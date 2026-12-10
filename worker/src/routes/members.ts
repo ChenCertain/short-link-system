@@ -356,14 +356,16 @@ members.put('/groups/:groupId/members/:userId/review', async (c) => {
     .run();
 
   // 配置变更后立即同步该用户「待审核短链」的审核归属
+  // 只同步本组内的短链：require_review 虽然是账号级字段，但审核归属按组解析，
+  // 跨组全量重算会让一个组的管理员动到其它组的审核队列。
   const latest = await c.env.DB.prepare('SELECT require_review, review_by FROM users WHERE id = ?')
     .bind(userId)
     .first<{ require_review: number; review_by: string }>();
   if (latest) {
     const pending = await c.env.DB.prepare(
-      "SELECT id, group_id FROM short_links WHERE created_by = ? AND review_status = 'pending'",
+      "SELECT id, group_id FROM short_links WHERE created_by = ? AND group_id = ? AND review_status = 'pending'",
     )
-      .bind(userId)
+      .bind(userId, groupId)
       .all<{ id: number; group_id: number | null }>();
     for (const item of pending.results) {
       let nextGroupId: number | null = null;

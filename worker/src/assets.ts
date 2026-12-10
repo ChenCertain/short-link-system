@@ -52,6 +52,12 @@ export async function fetchIndexHtml(env: Env, requestUrl?: string): Promise<Res
 
 /** 服务静态资源，未命中且是页面导航时回退到 index.html */
 export async function serveStatic(c: Context<{ Bindings: Env }>): Promise<Response> {
+  // 静态资源绑定只处理读取类请求；把带请求体的方法转发过去会在运行时读取已发送的请求流
+  // （Uncaught TypeError: Can't read from request stream after response has been sent）
+  if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
+    return new Response('方法不被允许', { status: 405, headers: { Allow: 'GET, HEAD' } });
+  }
+
   const { pathname } = new URL(c.req.url);
   const response = await c.env.ASSETS.fetch(c.req.raw);
 

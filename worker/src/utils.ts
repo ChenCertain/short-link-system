@@ -328,29 +328,3 @@ export function beijingDayStart(reference: number = Math.floor(Date.now() / 1000
 export function beijingDateKey(timestamp: number): string {
   return new Date((timestamp + BEIJING_OFFSET) * 1000).toISOString().slice(0, 10);
 }
-
-// 解析 User-Agent 简化信息
-export function parseUserAgent(ua: string | null): { browser: string; os: string; device: string } {
-  if (!ua) return { browser: 'Unknown', os: 'Unknown', device: 'Unknown' };
-  let browser = 'Unknown';
-  let os = 'Unknown';
-  let device = 'Desktop';
-
-  if (/Edg\//.test(ua)) browser = 'Edge';
-  else if (/Chrome\//.test(ua)) browser = 'Chrome';
-  else if (/Firefox\//.test(ua)) browser = 'Firefox';
-  else if (/Safari\//.test(ua)) browser = 'Safari';
-
-  // 注意顺序：iOS 的 UA 里包含 "like Mac OS X"，必须先于 macOS 判断
-  if (/Windows/.test(ua)) os = 'Windows';
-  else if (/iPhone|iPad|iPod/.test(ua)) os = 'iOS';
-  else if (/Android/.test(ua)) os = 'Android';
-  else if (/Mac OS/.test(ua)) os = 'macOS';
-  else if (/Linux/.test(ua)) os = 'Linux';
-
-  // 平板需先于手机判断（部分平板 UA 同时包含 Mobile）
-  if (/iPad|Tablet/.test(ua)) device = 'Tablet';
-  else if (/Mobile|Android|iPhone/.test(ua)) device = 'Mobile';
-
-  return { browser, os, device };
-}

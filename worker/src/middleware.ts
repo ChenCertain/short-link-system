@@ -11,7 +11,7 @@ import {
   assertJwtSecret,
   redactAuditDetail,
 } from './utils';
-import { getManagedGroupIds, hasGlobalPermission } from './permissions';
+import { hasGlobalPermission } from './permissions';
 
 // 从 Authorization header 提取并验证 JWT
 export const authMiddleware = createMiddleware<{
@@ -54,14 +54,12 @@ export const authMiddleware = createMiddleware<{
   // （其管理能力由项目组管理员身份决定）
   const role: UserRole = account.role === 'super_admin' ? 'super_admin' : 'user';
 
-  // 注入用户管理的项目组，便于后续权限判断
-  const managedGroupIds = role === 'super_admin' ? [] : await getManagedGroupIds(c.env.DB, payload.user_id);
-
+  // 管理中的项目组由各 handler 按需查询（如 getManagedGroupIds），
+  // 中间件不再为每个已认证请求白跑一次 D1 查询
   c.set('user', {
     ...payload,
     email: account.email || payload.email,
     role,
-    managed_group_ids: managedGroupIds,
   });
   await next();
 });
@@ -111,14 +109,25 @@ export async function logAudit(
   const location = getRequestLocation(request);
   // 统一脱敏：密码 / 验证码 / 令牌不写入审计日志
   const safeDetail = redactAuditDetail(detail);
+  // 审计写入失败不能影响已经成功的业务操作（例如建链已提交后返回 500 会诱导用户重复创建）
   try {
     await db.prepare(
       'INSERT INTO audit_logs (user_id, action, target_type, target_id, detail, ip, ip_hash, location) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
     ).bind(user_id, action, target_type || null, target_id || null, safeDetail, ip, ip_hash, location).run();
-  } catch {
-    // 迁移 0008 未执行时降级为不含地理位置的写入
+    return;
+  } catch (err) {
+    // 仅当迁移 0008 未执行（缺 location 列）时才降级重试
+    if (!/no such column/i.test(String(err))) {
+      console.error('[audit] 写入审计日志失败：', err);
+      return;
+    }
+  }
+
+  try {
     await db.prepare(
       'INSERT INTO audit_logs (user_id, action, target_type, target_id, detail, ip, ip_hash) VALUES (?, ?, ?, ?, ?, ?, ?)'
     ).bind(user_id, action, target_type || null, target_id || null, safeDetail, ip, ip_hash).run();
+  } catch (err) {
+    console.error('[audit] 降级写入审计日志仍失败：', err);
   }
 }

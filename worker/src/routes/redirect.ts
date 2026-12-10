@@ -6,8 +6,19 @@ import type { Env } from '../types';
 import { escapeHtml, getRequestIP, hashIP, normalizeHost, RESERVED_CODES, isSafeHttpUrl } from '../utils';
 import { fetchIndexHtml, serveStatic, HTML_SECURITY_HEADERS } from '../assets';
 import { LINK_CACHE_EDGE_TTL, LINK_CACHE_TTL, linkCacheKey } from '../cache';
+import { clearRateLimit, getRateLimit, incrementRateLimit } from '../ratelimit';
 
 const redirect = new Hono<{ Bindings: Env }>();
+
+// 访问密码校验的失败限流：访问密码由用户自设、往往是弱口令，不加限流可被在线爆破；
+// 而且每次校验都要跑一遍 PBKDF2（10 万次迭代），也会成为免鉴权的计算放大入口。
+const PASSWORD_FAIL_LIMIT = 10;
+const PASSWORD_FAIL_WINDOW = 900;
+
+/** 访问密码失败的计数桶（与登录失败分开，避免互相影响） */
+function passwordFailKey(request: Request): string {
+  return `pwdfail:${getRequestIP(request)}`;
+}
 
 // 保留路径：交给前端 SPA 处理，不作为短码解析（与自定义别名保留字保持一致）
 const RESERVED_PATHS = RESERVED_CODES;
@@ -368,6 +379,20 @@ redirect.get('/:code', async (c) => {
       return passwordPage(401);
     }
     const { verifyPassword } = await import('../utils');
+
+    // 限流：同一 IP 在窗口内失败次数过多则拒绝，避免在线爆破访问密码
+    const failKey = passwordFailKey(c.req.raw);
+    const rlStatus = await getRateLimit(c.env.DB, failKey, PASSWORD_FAIL_LIMIT, PASSWORD_FAIL_WINDOW);
+    if (rlStatus.blocked) {
+      if (wantsJson) {
+        return new Response(
+          JSON.stringify({ error: `密码尝试次数过多，请 ${rlStatus.retryAfter} 秒后再试`, code: 'RATE_LIMITED' }),
+          { status: 429, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return noticePage('尝试次数过多', `密码错误次数过多，请 ${rlStatus.retryAfter} 秒后再试`, 429);
+    }
+
     let password = '';
     try {
       password = decodeURIComponent(atob(authHeader.substring(7)));
@@ -376,6 +401,7 @@ redirect.get('/:code', async (c) => {
     }
     const valid = password ? await verifyPassword(password, link.password) : false;
     if (!valid) {
+      await incrementRateLimit(c.env.DB, failKey, PASSWORD_FAIL_WINDOW);
       if (wantsJson) {
         return new Response(JSON.stringify({ error: '密码错误' }), {
           status: 403,
@@ -384,15 +410,17 @@ redirect.get('/:code', async (c) => {
       }
       return passwordPage(403);
     }
+    await clearRateLimit(c.env.DB, failKey);
+  }
+
+  // 防御性校验：历史数据或直接改库可能留下非 http(s) 地址，跳转前再拦一次。
+  // （放在记访问日志之前：目标地址非法时用户并没有真正跳转，不该计入点击）
+  if (!isSafeHttpUrl(link.target_url)) {
+    return noticePage('短链配置异常', '该短链的目标地址无效，请联系管理员处理', 500);
   }
 
   // 记录访问日志（异步不阻塞跳转）
   await logAccess(c, link.id);
-
-  // 防御性校验：历史数据或直接改库可能留下非 http(s) 地址，跳转前再拦一次
-  if (!isSafeHttpUrl(link.target_url)) {
-    return noticePage('短链配置异常', '该短链的目标地址无效，请联系管理员处理', 500);
-  }
 
   // 执行跳转（302）
   return Response.redirect(link.target_url, link.redirect_type || 302);
@@ -401,7 +429,16 @@ redirect.get('/:code', async (c) => {
 // 密码验证页面跳转
 redirect.post('/:code/verify-password', async (c) => {
   const code = c.req.param('code');
-  const body = await c.req.json<{ password: string }>();
+  // 请求体为 null / 非 JSON 时不能让 c.req.json() 的 TypeError 变成 500
+  const body = await c.req
+    .json<{ password?: unknown } | null>()
+    .catch(() => null);
+  if (!body || typeof body.password !== 'string' || !body.password || body.password.length > 128) {
+    return new Response(JSON.stringify({ error: '请输入访问密码' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
 
   const link = await resolveLinkByCode(c.env, code, new URL(c.req.url).host, c.executionCtx);
 
@@ -422,13 +459,26 @@ redirect.post('/:code/verify-password', async (c) => {
   }
 
   const { verifyPassword } = await import('../utils');
+
+  // 限流：与「带 Authorization 直接访问」共用同一个 IP 失败计数
+  const failKey = passwordFailKey(c.req.raw);
+  const rlStatus = await getRateLimit(c.env.DB, failKey, PASSWORD_FAIL_LIMIT, PASSWORD_FAIL_WINDOW);
+  if (rlStatus.blocked) {
+    return new Response(
+      JSON.stringify({ error: `密码尝试次数过多，请 ${rlStatus.retryAfter} 秒后再试`, code: 'RATE_LIMITED' }),
+      { status: 429, headers: { 'Content-Type': 'application/json' } }
+    );
+  }
+
   const valid = await verifyPassword(body.password, link.password);
   if (!valid) {
+    await incrementRateLimit(c.env.DB, failKey, PASSWORD_FAIL_WINDOW);
     return new Response(JSON.stringify({ error: '密码错误' }), {
       status: 403,
       headers: { 'Content-Type': 'application/json' },
     });
   }
+  await clearRateLimit(c.env.DB, failKey);
 
   // 防御性校验：目标地址必须是 http(s)
   if (!isSafeHttpUrl(link.target_url)) {

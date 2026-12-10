@@ -10,7 +10,6 @@ import {
   beijingDateKey,
   beijingDayStart,
   jsonResponse,
-  parseUserAgent,
   parseIntClamped,
 } from '../utils';
 import { authMiddleware } from '../middleware';
@@ -336,74 +335,80 @@ stats.get('/link/:id', async (c) => {
   const days = parseDays(c.req.query('days'));
   const startDay = beijingDayStart() - (days - 1) * 86400;
 
-  // 趋势（北京时间自然日）
-  const trendRows = await c.env.DB.prepare(
-    `SELECT date(timestamp + ${BEIJING_OFFSET}, 'unixepoch') as date, COUNT(*) as clicks
+  // 浏览器 / 操作系统 / 设备分布：在 SQL 里按 UA 特征聚合。
+  // 以前是把时间窗内全部 user_agent 拉回内存再逐条解析，热门短链会拉出海量行，
+  // 既容易撞到 Worker 内存 / CPU 上限，也白占 D1 带宽。
+  const uaGroupSql = (expr: string) => `SELECT ${expr} AS name, COUNT(*) AS count
      FROM access_logs WHERE short_link_id = ? AND timestamp >= ?
-     GROUP BY date(timestamp + ${BEIJING_OFFSET}, 'unixepoch') ORDER BY date ASC`,
-  )
-    .bind(linkId, startDay)
-    .all<{ date: string; clicks: number }>();
+     GROUP BY name ORDER BY count DESC`;
+  const browserExpr = `CASE
+      WHEN COALESCE(user_agent, '') LIKE '%Edg/%' THEN 'Edge'
+      WHEN COALESCE(user_agent, '') LIKE '%Chrome/%' THEN 'Chrome'
+      WHEN COALESCE(user_agent, '') LIKE '%Firefox/%' THEN 'Firefox'
+      WHEN COALESCE(user_agent, '') LIKE '%Safari/%' THEN 'Safari'
+      ELSE 'Unknown' END`;
+  const osExpr = `CASE
+      WHEN COALESCE(user_agent, '') LIKE '%Windows%' THEN 'Windows'
+      WHEN COALESCE(user_agent, '') LIKE '%iPhone%' OR COALESCE(user_agent, '') LIKE '%iPad%'
+        OR COALESCE(user_agent, '') LIKE '%iPod%' THEN 'iOS'
+      WHEN COALESCE(user_agent, '') LIKE '%Android%' THEN 'Android'
+      WHEN COALESCE(user_agent, '') LIKE '%Mac OS%' THEN 'macOS'
+      WHEN COALESCE(user_agent, '') LIKE '%Linux%' THEN 'Linux'
+      ELSE 'Unknown' END`;
+  const deviceExpr = `CASE
+      WHEN user_agent IS NULL THEN 'Unknown'
+      WHEN user_agent LIKE '%iPad%' OR user_agent LIKE '%Tablet%' THEN 'Tablet'
+      WHEN user_agent LIKE '%Mobile%' OR user_agent LIKE '%Android%' OR user_agent LIKE '%iPhone%' THEN 'Mobile'
+      ELSE 'Desktop' END`;
 
-  // 来源 Referer 分布
-  const referers = await c.env.DB.prepare(
-    `SELECT COALESCE(referer, '直接访问') as referer, COUNT(*) as count
-     FROM access_logs WHERE short_link_id = ? AND timestamp >= ?
-     GROUP BY referer ORDER BY count DESC LIMIT 10`,
-  )
-    .bind(linkId, startDay)
-    .all();
-
-  // 国家/地区分布（世界地图用，保留前 50 个国家）
-  const countries = await c.env.DB.prepare(
-    `SELECT COALESCE(country, '未知') as country, COUNT(*) as count
-     FROM access_logs WHERE short_link_id = ? AND timestamp >= ?
-     GROUP BY country ORDER BY count DESC LIMIT 50`,
-  )
-    .bind(linkId, startDay)
-    .all<{ country: string; count: number }>();
-
-  // 省份 / 州分布
-  const regions = await c.env.DB.prepare(
-    `SELECT COALESCE(country, '未知') as country, COALESCE(NULLIF(region, ''), '') as region,
-            COUNT(*) as count
-     FROM access_logs WHERE short_link_id = ? AND timestamp >= ?
-     GROUP BY COALESCE(country, '未知'), COALESCE(region, '')
-     ORDER BY count DESC LIMIT 20`,
-  )
-    .bind(linkId, startDay)
-    .all<{ country: string; region: string; count: number }>();
-
-  // 浏览器/设备分布（从 User-Agent 解析）
-  const logs = await c.env.DB.prepare(
-    'SELECT user_agent FROM access_logs WHERE short_link_id = ? AND timestamp >= ?',
-  )
-    .bind(linkId, startDay)
-    .all();
-
-  const browserStats: Record<string, number> = {};
-  const osStats: Record<string, number> = {};
-  const deviceStats: Record<string, number> = {};
-  for (const log of logs.results as { user_agent: string | null }[]) {
-    const { browser, os, device } = parseUserAgent(log.user_agent);
-    browserStats[browser] = (browserStats[browser] || 0) + 1;
-    osStats[os] = (osStats[os] || 0) + 1;
-    deviceStats[device] = (deviceStats[device] || 0) + 1;
-  }
-
-  const sortByCount = (obj: Record<string, number>) =>
-    Object.entries(obj)
-      .map(([key, value]) => ({ name: key, count: value }))
-      .sort((a, b) => b.count - a.count);
-
-  // 最近访问明细（含访问 IP / 地区）
-  const recent = await c.env.DB.prepare(
-    `SELECT timestamp, ip, country, region, city, referer, user_agent
-     FROM access_logs WHERE short_link_id = ?
-     ORDER BY timestamp DESC LIMIT 50`,
-  )
-    .bind(linkId)
-    .all();
+  // 8 条查询互不依赖，并行执行（原来串行等待，延迟线性叠加）
+  const [trendRows, referers, countries, regions, browsers, osStats, devices, recent] = await Promise.all([
+    // 趋势（北京时间自然日）
+    c.env.DB.prepare(
+      `SELECT date(timestamp + ${BEIJING_OFFSET}, 'unixepoch') as date, COUNT(*) as clicks
+       FROM access_logs WHERE short_link_id = ? AND timestamp >= ?
+       GROUP BY date(timestamp + ${BEIJING_OFFSET}, 'unixepoch') ORDER BY date ASC`,
+    )
+      .bind(linkId, startDay)
+      .all<{ date: string; clicks: number }>(),
+    // 来源 Referer 分布
+    c.env.DB.prepare(
+      `SELECT COALESCE(referer, '直接访问') as referer, COUNT(*) as count
+       FROM access_logs WHERE short_link_id = ? AND timestamp >= ?
+       GROUP BY referer ORDER BY count DESC LIMIT 10`,
+    )
+      .bind(linkId, startDay)
+      .all(),
+    // 国家/地区分布（世界地图用，保留前 50 个国家）
+    c.env.DB.prepare(
+      `SELECT COALESCE(country, '未知') as country, COUNT(*) as count
+       FROM access_logs WHERE short_link_id = ? AND timestamp >= ?
+       GROUP BY country ORDER BY count DESC LIMIT 50`,
+    )
+      .bind(linkId, startDay)
+      .all<{ country: string; count: number }>(),
+    // 省份 / 州分布
+    c.env.DB.prepare(
+      `SELECT COALESCE(country, '未知') as country, COALESCE(NULLIF(region, ''), '') as region,
+              COUNT(*) as count
+       FROM access_logs WHERE short_link_id = ? AND timestamp >= ?
+       GROUP BY COALESCE(country, '未知'), COALESCE(region, '')
+       ORDER BY count DESC LIMIT 20`,
+    )
+      .bind(linkId, startDay)
+      .all<{ country: string; region: string; count: number }>(),
+    c.env.DB.prepare(uaGroupSql(browserExpr)).bind(linkId, startDay).all<{ name: string; count: number }>(),
+    c.env.DB.prepare(uaGroupSql(osExpr)).bind(linkId, startDay).all<{ name: string; count: number }>(),
+    c.env.DB.prepare(uaGroupSql(deviceExpr)).bind(linkId, startDay).all<{ name: string; count: number }>(),
+    // 最近访问明细（含访问 IP / 地区）
+    c.env.DB.prepare(
+      `SELECT timestamp, ip, country, region, city, referer, user_agent
+       FROM access_logs WHERE short_link_id = ?
+       ORDER BY timestamp DESC LIMIT 50`,
+    )
+      .bind(linkId)
+      .all(),
+  ]);
 
   // 不把访问密码哈希返回给前端（统计页只需要展示信息）
   const publicLink: Record<string, unknown> = { ...link };
@@ -415,9 +420,9 @@ stats.get('/link/:id', async (c) => {
     referers: referers.results,
     countries: countries.results,
     regions: regions.results,
-    browsers: sortByCount(browserStats),
-    os: sortByCount(osStats),
-    devices: sortByCount(deviceStats),
+    browsers: browsers.results,
+    os: osStats.results,
+    devices: devices.results,
     recent: recent.results,
   });
 });

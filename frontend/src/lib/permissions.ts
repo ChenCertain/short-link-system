@@ -39,7 +39,6 @@ export const PERMISSION_DEFS: PermissionDef[] = [
 export const GROUP_PERMISSION_DEFS = PERMISSION_DEFS.filter((p) => p.scope === 'group')
 export const GLOBAL_PERMISSION_DEFS = PERMISSION_DEFS.filter((p) => p.scope === 'global')
 export const GROUP_PERMISSION_KEYS = GROUP_PERMISSION_DEFS.map((p) => p.key)
-export const GLOBAL_PERMISSION_KEYS = GLOBAL_PERMISSION_DEFS.map((p) => p.key)
 
 /** 普通成员默认权限（与后端 MEMBER_DEFAULT_PERMISSIONS 一致） */
 export const MEMBER_DEFAULT_KEYS = ['link.create', 'link.view.group', 'link.update.own', 'link.delete.own']
@@ -61,9 +60,8 @@ export function groupByCategory(defs: PermissionDef[]): { category: string; item
   return order.map((category) => ({ category, items: bucket.get(category)! }))
 }
 
-/** 某身份的默认权限表 */
-export function defaultPermissionMap(role: 'admin' | 'member', scope: PermissionScope = 'group'): PermissionMap {
-  if (scope === 'global') return {}
+/** 某身份的默认权限表（仅组内权限；全局权限默认全部关闭，由后端按 users.permissions 判定） */
+export function defaultPermissionMap(role: 'admin' | 'member'): PermissionMap {
   const defaults = role === 'admin' ? ADMIN_DEFAULT_KEYS : MEMBER_DEFAULT_KEYS
   const map: PermissionMap = {}
   for (const key of GROUP_PERMISSION_KEYS) map[key] = defaults.includes(key)

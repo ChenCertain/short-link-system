@@ -21,6 +21,28 @@ import redirect from './routes/redirect';
 
 const app = new Hono<{ Bindings: Env }>();
 
+// ========== 路径规范化 ==========
+// 去掉路径末尾多余的斜杠（/abc/ → /abc，/abc/// → /abc），
+// 否则同一短链只是因为多了一个斜杠就会匹配不上路由而返回 404。
+// 规范化后原地重新分发：地址栏不变、不额外增加一跳重定向，且对 API/SPA 路由同样生效。
+app.use('*', async (c, next) => {
+  const url = new URL(c.req.url);
+  if (url.pathname === '/' || !url.pathname.endsWith('/')) return next();
+
+  url.pathname = url.pathname.replace(/\/+$/, '') || '/';
+
+  // 只复制需要的字段：cf 只在入站请求上提供，不显式带上会让访问日志丢掉国家 / 地区
+  const raw = c.req.raw;
+  const init: RequestInit & { cf?: unknown } = {
+    method: raw.method,
+    headers: raw.headers,
+    cf: (raw as RequestInit & { cf?: unknown }).cf,
+  };
+  if (raw.method !== 'GET' && raw.method !== 'HEAD') init.body = raw.body;
+
+  return app.fetch(new Request(url.toString(), init), c.env, c.executionCtx);
+});
+
 // ========== CORS 中间件 ==========
 // 默认同源部署，不放开跨域；如需跨域调用，配置 CORS_ALLOWED_ORIGINS（逗号分隔的来源，精确匹配）
 app.use('*', async (c, next) => {
@@ -50,8 +72,8 @@ app.onError((err, c) => {
   if (err instanceof HTTPException) return err.getResponse();
 
   // 请求体不是合法 JSON 时属于客户端错误，不应返回 500
-  const contentType = c.req.header('Content-Type') || '';
-  if (err instanceof SyntaxError && contentType.toLowerCase().includes('application/json')) {
+  // （不依赖 Content-Type：浏览器 / 脚本没带该头时同样会抛出 SyntaxError）
+  if (err instanceof SyntaxError) {
     return c.json({ error: '请求体格式不正确，请提交合法的 JSON' }, 400);
   }
 

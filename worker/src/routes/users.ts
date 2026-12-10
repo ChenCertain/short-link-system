@@ -6,6 +6,7 @@ import { Hono } from 'hono';
 import type { Env, JWTPayload } from '../types';
 import { jsonResponse, hashPassword, parseIntClamped } from '../utils';
 import { authMiddleware, requireGlobalPermission, logAudit } from '../middleware';
+import { invalidateLinkCache } from '../cache';
 import {
   GLOBAL_PERMISSION_KEYS,
   getGlobalPermissions,
@@ -511,6 +512,12 @@ users.delete('/:id', requireGlobalPermission('user.manage'), async (c) => {
     }
   }
 
+  // 删除前取出该用户创建的短码：删除后必须清掉跳转缓存，
+  // 否则被删短链在其 TTL 内仍会跳转，别名被别人重新占用后还会串到旧目标
+  const removedCodes = await c.env.DB.prepare('SELECT short_code FROM short_links WHERE created_by = ?')
+    .bind(userId)
+    .all<{ short_code: string }>();
+
   // 先清理关联数据，避免外键约束导致删除失败
   await c.env.DB.batch([
     c.env.DB.prepare(
@@ -522,6 +529,12 @@ users.delete('/:id', requireGlobalPermission('user.manage'), async (c) => {
     c.env.DB.prepare('UPDATE project_groups SET created_by = ? WHERE created_by = ?').bind(currentUser.user_id, userId),
     c.env.DB.prepare('DELETE FROM users WHERE id = ?').bind(userId),
   ]);
+
+  if (removedCodes.results.length > 0) {
+    c.executionCtx.waitUntil(
+      invalidateLinkCache(c.env, ...removedCodes.results.map((row) => row.short_code)),
+    );
+  }
 
   await logAudit(c.env.DB, currentUser.user_id, 'delete_user', c.req.raw, 'user', userId);
 

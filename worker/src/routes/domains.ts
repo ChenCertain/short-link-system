@@ -126,10 +126,9 @@ domains.post('/', requireRole('super_admin'), async (c) => {
 
   const domainId = result.meta.last_row_id;
 
-  // 如果设为默认，取消其他默认
-  if (body.is_default_short_link) {
-    await c.env.DB.prepare('UPDATE domains SET is_default_short_link = 0 WHERE id != ?').bind(domainId).run();
-  }
+  // 新建域名一定是 pending_verification，这里不清理其它域名上的默认标记：
+  // 默认短链域名只在「已启用（active）」时才会被使用，过早清空会让平台短暂没有可用默认域名。
+  // 该域名验证通过、真正生效时再统一收敛为唯一默认（见 POST /:id/verify）。
 
   await logAudit(c.env.DB, c.get('user').user_id, 'add_domain', c.req.raw, 'domain', domainId as number, JSON.stringify(body));
 
@@ -195,6 +194,9 @@ domains.put('/:id', requireRole('super_admin'), async (c) => {
   if (body.is_default_short_link !== undefined) {
     updates.push('is_default_short_link = ?');
     params.push(body.is_default_short_link ? 1 : 0);
+  } else if (domain.is_default_short_link === 1 && (nextType === 'admin' || nextStatus !== 'active')) {
+    // 变成管理域名或被停用后不能再保留默认短链域名标记，否则默认域名会「消失」
+    updates.push('is_default_short_link = 0');
   }
 
   if (updates.length === 0) {
@@ -276,7 +278,8 @@ async function dohQuery(name: string, type: 'A' | 'AAAA' | 'CNAME' | 'NS'): Prom
   try {
     const resp = await fetch(
       `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${type}`,
-      { headers: { Accept: 'application/dns-json' } }
+      // 加超时：DoH 挂起会把整个请求拖到 Worker 超时
+      { headers: { Accept: 'application/dns-json' }, signal: AbortSignal.timeout(4000) }
     );
     const data = (await resp.json()) as { Answer?: { data?: string }[] };
     return (data.Answer || []).map((a) => (a.data || '').trim());
@@ -390,6 +393,17 @@ domains.post('/:id/verify', requireRole('super_admin'), async (c) => {
   if (result.verified) {
     await c.env.DB.prepare("UPDATE domains SET status = 'active', updated_at = ? WHERE id = ?")
       .bind(Math.floor(Date.now() / 1000), domainId).run();
+
+    // 域名生效后收敛默认标记：同时只允许一个「已启用」域名作为默认短链域名
+    const activated = await c.env.DB.prepare('SELECT is_default_short_link FROM domains WHERE id = ?')
+      .bind(domainId)
+      .first<{ is_default_short_link: number }>();
+    if (activated?.is_default_short_link === 1) {
+      await c.env.DB.prepare(
+        "UPDATE domains SET is_default_short_link = 0 WHERE id != ? AND is_default_short_link = 1"
+      ).bind(domainId).run();
+    }
+
     await logAudit(c.env.DB, c.get('user').user_id, 'verify_domain', c.req.raw, 'domain', domainId, result.method || '');
     return jsonResponse({ success: true, verified: true, method: result.method, message: result.message });
   }

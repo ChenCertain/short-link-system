@@ -304,7 +304,13 @@ links.post('/:id/review', authMiddleware, async (c) => {
   const linkId = parseInt(c.req.param('id'));
   if (!Number.isFinite(linkId)) return jsonResponse({ error: '无效的短链 ID' }, 400);
   const currentUser = c.get('user');
-  const body = await c.req.json<{ approved: boolean; note?: string }>();
+  const body = await c.req
+    .json<{ approved?: unknown; note?: unknown } | null>()
+    .catch(() => null);
+  // approved 必须是布尔值：以前用 !!body.approved，字符串 "false" 会被当成通过
+  if (!body || typeof body.approved !== 'boolean') {
+    return jsonResponse({ error: 'approved 必须是布尔值' }, 400);
+  }
 
   const link = await c.env.DB.prepare(
     'SELECT id, short_code, name, target_url, created_by, group_id, domain_id, review_status, review_group_id FROM short_links WHERE id = ?'
@@ -328,8 +334,13 @@ links.post('/:id/review', authMiddleware, async (c) => {
     return jsonResponse({ error: '该短链不在待审核状态' }, 400);
   }
 
-  const approved = !!body.approved;
-  const note = body.note?.trim() || null;
+  // 不能审核自己创建的短链：否则创建者自己就是审核人，「需审核」形同虚设
+  if (link.created_by === currentUser.user_id) {
+    return jsonResponse({ error: '不能审核自己创建的短链' }, 403);
+  }
+
+  const approved = body.approved;
+  const note = typeof body.note === 'string' ? body.note.trim() || null : null;
   const now = Math.floor(Date.now() / 1000);
 
   await c.env.DB.prepare(

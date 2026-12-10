@@ -18,7 +18,9 @@ import type {
   UserItem,
 } from './types'
 
-const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || ''
+// 去掉末尾斜杠：否则 VITE_API_BASE="https://x.com/" 会拼出 https://x.com//api/...
+// （Hono 匹配不到双斜杠路径，请求会落到 SPA 兜底返回 HTML）
+const API_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) || '').trim().replace(/\/+$/, '')
 const TOKEN_KEY = 'sl_token'
 
 export class ApiError extends Error {
