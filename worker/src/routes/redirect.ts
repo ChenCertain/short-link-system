@@ -4,7 +4,15 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Env } from '../types';
 import { escapeHtml, getRequestIP, hashIP, normalizeHost, RESERVED_CODES, isSafeHttpUrl } from '../utils';
-import { fetchIndexHtml, serveStatic, HTML_SECURITY_HEADERS } from '../assets';
+import {
+  fetchIndexHtml,
+  serveStatic,
+  HTML_SECURITY_HEADERS,
+  NOTICE_SECURITY_HEADERS,
+  htmlSecurityHeaders,
+  passwordPageCsp,
+  generateCspNonce,
+} from '../assets';
 import {
   LINK_CACHE_EDGE_TTL,
   LINK_CACHE_TTL,
@@ -45,7 +53,10 @@ function passwordFailKey(request: Request): string {
 // 保留路径：交给前端 SPA 处理，不作为短码解析（与自定义别名保留字保持一致）
 const RESERVED_PATHS = RESERVED_CODES;
 
-// 统一的提示页面
+// 统一的提示页面。
+// CSP 用 NOTICE_SECURITY_HEADERS（default-src 'none' 的最严集合）：本页只有内联 <style>、
+// 内联 svg 和指向 "/" 的链接，没有脚本、没有外链资源，所以不能沿用 SPA 那份策略
+// （SPA 那份要放行 Turnstile 脚本、data: 图片与 /api 连接，对本页是多余的攻击面）。
 function noticePage(title: string, description: string, status: number): Response {
   const html = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -97,7 +108,7 @@ function noticePage(title: string, description: string, status: number): Respons
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
-      ...HTML_SECURITY_HEADERS,
+      ...NOTICE_SECURITY_HEADERS,
     },
   });
 }
@@ -196,8 +207,17 @@ async function resolveLinkByCode(
   return loadLink(env, code, target, ctx);
 }
 
-/** 密码访问页面（替代原来的 JSON 响应），短链编码由页面脚本从 location 中读取 */
+/**
+ * 密码访问页面（替代原来的 JSON 响应），短链编码由页面脚本从 location 中读取。
+ *
+ * CSP：本页有一段**必须**执行的内联脚本（提交表单 → POST .../verify-password），
+ * 因此不能沿用 SPA 的 `script-src 'self'`（内联脚本没有 src，会被直接拦掉），
+ * 也不放开 'unsafe-inline'（那等于把 XSS 缓解还回去）。这里每次请求生成一次性 nonce，
+ * 只给这一段脚本放行：攻击者注入的 <script> 因为没有 nonce 仍然执行不了。
+ * 头本身仍由 assets.ts 的 htmlSecurityHeaders(passwordPageCsp(nonce)) 统一组装。
+ */
 function passwordPage(status = 401): Response {
+  const nonce = generateCspNonce();
   const html = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -255,7 +275,7 @@ function passwordPage(status = 401): Response {
     </form>
     <div class="code">HTTP ${status}</div>
   </div>
-  <script>
+  <script nonce="${nonce}">
     (function () {
       var form = document.getElementById('f');
       var input = document.getElementById('pwd');
@@ -297,12 +317,21 @@ function passwordPage(status = 401): Response {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
-      ...HTML_SECURITY_HEADERS,
+      // 注意：nonce 只对本次响应有效，绝不能被缓存复用 —— 因此本页始终 no-store，
+      // 且 CSP 头必须由同一个 nonce 变量生成（不要改成常量或静态字符串）
+      ...htmlSecurityHeaders(passwordPageCsp(nonce)),
     },
   });
 }
 
-/** 返回前端 SPA 页面（由 React Router 渲染 NotFound），同时保留指定的状态码 */
+/**
+ * 返回前端 SPA 页面（由 React Router 渲染 NotFound），同时保留指定的状态码。
+ *
+ * 这里**必须**用 SPA 那份策略（HTML_SECURITY_HEADERS）：文档就是 dist/index.html，
+ * 里面的脚本是 /assets/*.js 外链、样式是 /assets/*.css 外链，没有内联脚本；
+ * 换成提示页那份 default-src 'none' 或密码页的 nonce 集合会立刻把整个应用打成白屏。
+ * 「index.html 没有内联脚本」正是第 1 步把主题脚本挪到 /theme-init.js 换来的前提。
+ */
 async function spaPage(c: Context<{ Bindings: Env }>, status: number): Promise<Response> {
   const asset = await fetchIndexHtml(c.env, c.req.url);
 

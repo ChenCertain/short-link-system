@@ -58,11 +58,20 @@ members.get('/scope', async (c) => {
   const allGroups = await c.env.DB.prepare('SELECT id, name, parent_id FROM project_groups').all<GroupRow>();
   const byId = new Map(allGroups.results.map((g) => [g.id, g]));
 
-  const pathOf = (id: number, depth = 0): string => {
-    const row = byId.get(id);
-    if (!row || depth > 20) return '';
-    const parent = row.parent_id ? pathOf(row.parent_id, depth + 1) : '';
-    return parent ? `${parent} / ${row.name}` : row.name;
+  // 组路径：迭代向上收集祖先，visited 集合保护循环父子链（A→B→A），路径长度只由数据决定。
+  // 原先的 depth > 20 硬截断会把第 21 层以上的祖先静默丢掉（与 groups.ts / users.ts 同一实现）。
+  const pathOf = (id: number): string => {
+    const names: string[] = [];
+    const visited = new Set<number>();
+    let current: number | null = id;
+    while (current !== null && !visited.has(current)) {
+      visited.add(current);
+      const row = byId.get(current);
+      if (!row) break;
+      names.unshift(row.name);
+      current = row.parent_id ?? null;
+    }
+    return names.join(' / ');
   };
 
   let scopeIds: number[];

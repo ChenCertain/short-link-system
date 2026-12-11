@@ -282,7 +282,7 @@ curl -sS "$HOST/api/auth/init" \
 
 | 变量 | 说明 |
 |------|------|
-| `VITE_API_BASE` | 接口基地址前缀。留空（默认）走同源 `/api`；仅在前后端分离部署时填写，如 `https://api.example.com`（末尾斜杠会自动去掉） |
+| `VITE_API_BASE` | 接口基地址前缀。留空（默认）走同源 `/api`；仅在前后端分离部署时填写，如 `https://api.example.com`（末尾斜杠会自动去掉）。**填写后必须把该源追加进 CSP 的 `connect-src`**（见 `worker/src/assets.ts` 的 `SPA_CSP`），否则浏览器会把所有接口请求当作 CSP 违规拦掉 |
 
 前端变量写在 `frontend/.env`（Vite 只读前端目录下的 `.env*` 文件），变量名模板见 `frontend/.env.example`；
 `frontend/.env` 已被 `.gitignore` 忽略，`frontend/.env.example` 会提交到仓库且不含任何真实值。
@@ -298,6 +298,7 @@ curl -sS "$HOST/api/auth/init" \
 - **上线到首次初始化之间是最危险的空窗**：不配 `INIT_TOKEN` 时，任何人都能先用自己的邮箱把最高权限账户抢注掉。生产环境请先配 `INIT_TOKEN` 再公开访问域名。
 - 登录相关接口内置 **IP 维度限流**：失败次数**按入口独立计数**（登录 / 发码时的口令校验 / 首次设置密码 / 首次初始化各自一个桶），同一 IP 在某个入口的窗口期内失败超限即返回 429；成功登录只清空「登录」这一个入口的计数，不会顺带重置发码额度。每个入口另有一条按失败上限 × 4 推导的请求量上限用于压并发洪水。阈值见上表 `RATE_LIMIT_*` 变量。限流按 IP 计数，不会因他人恶意尝试而锁死某个账户。
 - 短链**下线时效**：驳回 / 停用 / 删除 / 域名停用会写入 120 秒的下线标记（KV 墓碑），跳转侧先读标记再读缓存，因此对后续请求立即生效；Cloudflare KV 跨边缘节点的写入复制是平台约束（通常 ≤60 秒），期间仍由 D1 的状态校验兜底，最坏情况按「≤60 秒内全部边缘一致」评估。
+- **CSP 按页面类型分策略**（统一在 `worker/src/assets.ts` 导出，路由层不得手写）：SPA 为 `script-src 'self' https://challenges.cloudflare.com`（**不含** `'unsafe-inline'` / `'unsafe-eval'`，首屏主题脚本已挪到根路径 `/theme-init.js` 外链加载），跳转提示页为 `default-src 'none'` 最严集合，访问密码页每次请求生成 nonce 只放行那段内联脚本；前端若新增第三方脚本、iframe、字体或接口源，必须同步改这几处策略常量，否则会被浏览器拦掉。
 - 发现安全问题请通过 Issue 反馈，避免直接公开可复现的利用细节。
 
 ## 参与贡献

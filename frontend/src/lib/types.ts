@@ -127,7 +127,11 @@ export interface GroupDetail {
   links: GroupLink[]
   /** 组内短链总数（不受 links 明细条数限制） */
   links_total?: number
-  /** links 明细是否因条数上限被截断（超出上限时 true） */
+  /** 当前返回的短链页码（1 起，服务端分页） */
+  links_page?: number
+  /** 当前分页大小（服务端实际生效的每页条数） */
+  links_page_size?: number
+  /** links 明细是否仍被截断（分页后正常为 false；权限受限只返回部分时为 true） */
   links_truncated?: boolean
   subGroups: { id: number; name: string; description: string | null }[]
   can_manage: boolean

@@ -49,6 +49,10 @@ import { formatDateTime, ROLE_LABELS } from '@/lib/utils'
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
+// 组内短链：服务端分页，默认 20 条/页
+const LINKS_PAGE_SIZE_OPTIONS = [20, 50, 100] as const
+const DEFAULT_LINKS_PAGE_SIZE = LINKS_PAGE_SIZE_OPTIONS[0]
+
 function GroupNode({
   group,
   selectedId,
@@ -114,11 +118,16 @@ export default function Groups() {
 
   const [detail, setDetail] = useState<GroupDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
+  // 组内短链真分页状态（请求参数发给后端，不再一次拉 200 条）
+  const [linksPage, setLinksPage] = useState(1)
+  const [linksPageSize, setLinksPageSize] = useState<number>(DEFAULT_LINKS_PAGE_SIZE)
   // 详情区容器：移动端选中项目组后滚动到详情，避免「点了没反应」（详情在树卡片下方）
   const detailRef = useRef<HTMLDivElement>(null)
 
   const handleSelectGroup = useCallback((id: number) => {
     setSelectedId(id)
+    // 切换项目组时回到第 1 页，避免停留在上一组的页码上
+    setLinksPage(1)
     if (window.matchMedia('(max-width: 1023px)').matches) {
       requestAnimationFrame(() => {
         detailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -205,10 +214,10 @@ export default function Groups() {
   }, [loadGroups])
 
   const loadDetail = useCallback(
-    async (id: number) => {
+    async (id: number, page: number = linksPage, pageSize: number = linksPageSize) => {
       setDetailLoading(true)
       try {
-        const data = await groupsApi.detail(id)
+        const data = await groupsApi.detail(id, { linksPage: page, linksPageSize: pageSize })
         setDetail(data)
       } catch (err) {
         show((err as Error).message, 'error')
@@ -217,12 +226,13 @@ export default function Groups() {
         setDetailLoading(false)
       }
     },
-    [show],
+    [show, linksPage, linksPageSize],
   )
 
+  // 选中项目组 / 切换页码 / 切换每页条数都会按新的分页参数重新请求该页
   useEffect(() => {
-    if (selectedId) void loadDetail(selectedId)
-  }, [selectedId, loadDetail])
+    if (selectedId) void loadDetail(selectedId, linksPage, linksPageSize)
+  }, [selectedId, linksPage, linksPageSize, loadDetail])
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -242,6 +252,7 @@ export default function Groups() {
       setCreateOpen(false)
       setCreateForm({ name: '', description: '', parent_id: '' })
       await loadGroups()
+      setLinksPage(1)
       setSelectedId(result.id)
     } catch (err) {
       setCreateError((err as Error).message)
@@ -294,7 +305,10 @@ export default function Groups() {
       setDeletingGroupId(null)
       await loadGroups()
       // 删除后回到父组，避免右侧详情空白
-      if (selectedId === deletingGroupId) setSelectedId(parentId)
+      if (selectedId === deletingGroupId) {
+        setLinksPage(1)
+        setSelectedId(parentId)
+      }
     } catch (err) {
       show((err as Error).message, 'error')
     } finally {
@@ -450,10 +464,18 @@ export default function Groups() {
     isSuperAdmin
     || (!!detail?.group.parent_id && !detail?.is_direct_admin && can(detail?.permissions, 'group.delete'))
 
-  // 组内短链总数以 links_total 为准：links 明细只取最近 N 条，直接用 length 会在超过上限的组里少报
+  // 组内短链改为服务端分页：总数以 links_total 为准（links 只是当前页），
+  // 页码与每页条数以响应里的 links_page / links_page_size 为准，缺失时回退本地状态。
   const groupLinksTotal = detail?.links_total ?? detail?.links.length ?? 0
-  const groupLinksTruncated = detail?.links_truncated === true
-    || groupLinksTotal > (detail?.links.length ?? 0)
+  const effectiveLinksPageSize = detail?.links_page_size || linksPageSize
+  const groupLinksTotalPages = Math.max(1, Math.ceil(groupLinksTotal / effectiveLinksPageSize))
+  const currentLinksPage = Math.min(Math.max(1, detail?.links_page || linksPage), groupLinksTotalPages)
+
+  // 总数变少（删除短链、切换组）时把页码收敛到最后一页，避免停在空页
+  useEffect(() => {
+    if (!detail) return
+    if (linksPage > groupLinksTotalPages) setLinksPage(groupLinksTotalPages)
+  }, [detail, linksPage, groupLinksTotalPages])
 
   const openMemberModal = () => {
     setMemberRole('member')
@@ -637,7 +659,7 @@ export default function Groups() {
                   </div>
                   <div>
                     <p className="text-xs text-gray-400">组内短链</p>
-                    <p className="mt-1 font-medium text-gray-900 dark:text-gray-100">{detail.links.length}</p>
+                    <p className="mt-1 font-medium text-gray-900 dark:text-gray-100">{groupLinksTotal}</p>
                   </div>
                   <div>
                     <p className="text-xs text-gray-400">创建者</p>
@@ -648,13 +670,15 @@ export default function Groups() {
                 </div>
               </Card>
 
-              {/* 组内短链 */}
+              {/* 组内短链（服务端分页：默认 20 条/页，可切 20 / 50 / 100） */}
               <Card>
                 <CardHeader
                   title="组内短链"
-                  description={`共 ${groupLinksTotal} 条${groupLinksTruncated ? `，当前仅显示最近 ${detail.links.length} 条` : ''}，组内成员均可查看`}
+                  description={`共 ${groupLinksTotal} 条 · 第 ${currentLinksPage} / ${groupLinksTotalPages} 页，组内成员均可查看`}
                 />
-                {detail.links.length === 0 ? (
+                {/* 分页后 links 只是当前页；总数与页码已由 CardHeader 与下方分页栏展示，
+                    links_truncated 语义为「后面还有更多页」，不再额外渲染提示条 */}
+                {groupLinksTotal === 0 ? (
                   <EmptyState
                     title="该项目组暂无短链"
                     description={
@@ -663,7 +687,14 @@ export default function Groups() {
                         : '组内成员创建短链时选择该项目组即可在此查看'
                     }
                   />
+                ) : detail.links.length === 0 ? (
+                  // 组内还有短链但当前页为空（例如最后一页被删空）：只提示本页为空，不误报「暂无短链」
+                  <EmptyState
+                    title="本页暂无短链"
+                    description={`共 ${groupLinksTotal} 条短链，正在回到最后一页`}
+                  />
                 ) : (
+                  <>
                   <div className="overflow-x-auto overscroll-x-contain">
                     <table className="w-full text-sm md:min-w-[640px]">
                       <thead className="bg-gray-50 text-left text-xs uppercase tracking-wide text-gray-500 dark:bg-gray-800/50 dark:text-gray-400">
@@ -738,6 +769,45 @@ export default function Groups() {
                       </tbody>
                     </table>
                   </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 px-4 py-3 text-sm dark:border-gray-800 sm:px-5">
+                    <span className="text-gray-500 dark:text-gray-400">
+                      共 {groupLinksTotal} 条 · 第 {currentLinksPage} / {groupLinksTotalPages} 页
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Select
+                        aria-label="每页条数"
+                        className="h-9 w-[92px] text-xs"
+                        value={String(linksPageSize)}
+                        onChange={(e) => {
+                          setLinksPageSize(Number(e.target.value))
+                          setLinksPage(1)
+                        }}
+                      >
+                        {LINKS_PAGE_SIZE_OPTIONS.map((size) => (
+                          <option key={size} value={size}>
+                            {size} 条/页
+                          </option>
+                        ))}
+                      </Select>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={currentLinksPage <= 1}
+                        onClick={() => setLinksPage((p) => Math.max(1, p - 1))}
+                      >
+                        上一页
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={currentLinksPage >= groupLinksTotalPages}
+                        onClick={() => setLinksPage((p) => Math.min(groupLinksTotalPages, p + 1))}
+                      >
+                        下一页
+                      </Button>
+                    </div>
+                  </div>
+                  </>
                 )}
               </Card>
 

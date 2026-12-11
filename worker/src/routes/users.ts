@@ -55,14 +55,23 @@ async function loadGroupPaths(db: D1Database): Promise<Map<number, string>> {
   const byId = new Map(rows.results.map((row) => [row.id, row]));
   const cache = new Map<number, string>();
 
-  const build = (id: number, depth = 0): string => {
+  // 迭代向上收集祖先，visited 集合保护循环父子链（A→B→A），路径长度只由数据决定；
+  // 原先的 depth > 20 硬截断会把第 21 层以上的祖先静默丢掉（与 members.ts / groups.ts 同一实现）。
+  const build = (id: number): string => {
     const cached = cache.get(id);
     if (cached) return cached;
-    const row = byId.get(id);
-    if (!row || depth > 20) return '';
-    const parent = row.parent_id ? build(row.parent_id, depth + 1) : '';
-    const path = parent ? `${parent} / ${row.name}` : row.name;
-    cache.set(id, path);
+    const names: string[] = [];
+    const visited = new Set<number>();
+    let current: number | null = id;
+    while (current !== null && !visited.has(current)) {
+      visited.add(current);
+      const row = byId.get(current);
+      if (!row) break;
+      names.unshift(row.name);
+      current = row.parent_id ?? null;
+    }
+    const path = names.join(' / ');
+    if (path) cache.set(id, path);
     return path;
   };
 

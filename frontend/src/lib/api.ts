@@ -216,7 +216,20 @@ export const usersApi = {
 // ============ 项目组 ============
 export const groupsApi = {
   list: () => get<{ groups: ProjectGroup[] }>('/api/groups'),
-  detail: (id: number) => get<GroupDetail>(`/api/groups/${id}`),
+  /**
+   * 项目组详情。
+   * 组内短链走服务端分页（linksPage / linksPageSize，默认 20 条/页）。
+   * 响应里 links_total / links_page / links_page_size 用于渲染「共 N 条 · 第 X / Y 页」；
+   * links_truncated 表示后端还有后续页（links_total > links_page * links_page_size），
+   * 前端不渲染任何「仅显示部分」提示，是否还有下一页由 links_total 与 links_page_size 推导。
+   */
+  detail: (id: number, params: { linksPage?: number; linksPageSize?: number } = {}) => {
+    const q = new URLSearchParams()
+    if (params.linksPage) q.set('linksPage', String(params.linksPage))
+    if (params.linksPageSize) q.set('linksPageSize', String(params.linksPageSize))
+    const qs = q.toString()
+    return get<GroupDetail>(`/api/groups/${id}${qs ? `?${qs}` : ''}`)
+  },
   availableDomains: (id: number) =>
     get<{ domains: { id: number; domain: string; is_default_short_link: number }[] }>(
       `/api/groups/${id}/available-domains`,

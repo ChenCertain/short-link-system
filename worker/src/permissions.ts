@@ -22,20 +22,10 @@ export async function isGroupMember(db: D1Database, userId: number, groupId: num
 
 /** 用户是否是该组的管理员（含父组管理员，父组管理员可管理子组） */
 export async function isGroupAdminOf(db: D1Database, userId: number, groupId: number): Promise<boolean> {
-  let current: number | null = groupId;
-  for (let i = 0; i < 20 && current; i++) {
-    const admin = await db
-      .prepare("SELECT id FROM user_group_relations WHERE user_id = ? AND group_id = ? AND role = 'admin'")
-      .bind(userId, current)
-      .first();
-    if (admin) return true;
-    const group: { parent_id: number | null } | null = await db
-      .prepare('SELECT parent_id FROM project_groups WHERE id = ?')
-      .bind(current)
-      .first<{ parent_id: number | null }>();
-    current = group?.parent_id ?? null;
-  }
-  return false;
+  // 一次读出 parent 映射 + 带 visited 的链构建，再按链批量查一次管理员关系；
+  // 不再有「第 20 层之后静默失权」的层级硬上限（见 buildGroupChain）。
+  const parentOf = await loadParentMap(db);
+  return userHasAdminInChain(db, userId, buildGroupChain(parentOf, groupId));
 }
 
 /**
@@ -136,16 +126,10 @@ export async function isDomainBoundToAncestor(
   groupId: number,
   domainId: number,
 ): Promise<boolean> {
-  let current = await getParentId(db, groupId);
-  for (let i = 0; i < 20 && current; i++) {
-    const bound = await db
-      .prepare('SELECT id FROM group_domain_relations WHERE group_id = ? AND domain_id = ?')
-      .bind(current, domainId)
-      .first();
-    if (bound) return true;
-    current = await getParentId(db, current);
-  }
-  return false;
+  const parentOf = await loadParentMap(db);
+  const parentId = parentOf.get(groupId) ?? null;
+  if (parentId === null) return false;
+  return isDomainBoundInChain(db, domainId, buildGroupChain(parentOf, parentId));
 }
 
 /**
@@ -153,20 +137,8 @@ export async function isDomainBoundToAncestor(
  * 或任一祖先组的成员 / 管理员（父组可见子组）
  */
 export async function isGroupVisibleToUser(db: D1Database, userId: number, groupId: number): Promise<boolean> {
-  let current: number | null = groupId;
-  for (let i = 0; i < 20 && current; i++) {
-    const rel = await db
-      .prepare('SELECT id FROM user_group_relations WHERE user_id = ? AND group_id = ?')
-      .bind(userId, current)
-      .first();
-    if (rel) return true;
-    const group: { parent_id: number | null } | null = await db
-      .prepare('SELECT parent_id FROM project_groups WHERE id = ?')
-      .bind(current)
-      .first<{ parent_id: number | null }>();
-    current = group?.parent_id ?? null;
-  }
-  return false;
+  const parentOf = await loadParentMap(db);
+  return userHasRelationInChain(db, userId, buildGroupChain(parentOf, groupId));
 }
 
 /** 组内是否存在「具备审核权限」的管理员（组管理员默认拥有 link.review，可被单独关闭） */
@@ -192,10 +164,13 @@ export async function resolveReviewGroupId(
   mode: 'auto' | 'parent' = 'auto',
 ): Promise<number | null> {
   if (!groupId) return null;
-  let current: number | null = mode === 'parent' ? await getParentId(db, groupId) : groupId;
-  for (let i = 0; i < 20 && current; i++) {
+  const parentOf = await loadParentMap(db);
+  const start = mode === 'parent' ? parentOf.get(groupId) ?? null : groupId;
+  if (start === null) return null;
+  // 逐层判定「该层是否有具备审核权限的管理员」必须保留（要返回具体是哪一层），
+  // 但链的终点只由数据决定，循环父子链由 visited 截断（见 buildGroupChain）。
+  for (const current of buildGroupChain(parentOf, start)) {
     if (await groupHasReviewer(db, current)) return current;
-    current = await getParentId(db, current);
   }
   return null;
 }
@@ -203,8 +178,8 @@ export async function resolveReviewGroupId(
 /** 收集某个项目组的审核人邮箱（该组及祖先组中「具备审核权限」的管理员），去重 */
 export async function getGroupReviewerEmails(db: D1Database, groupId: number): Promise<string[]> {
   const emails = new Set<string>();
-  let current: number | null = groupId;
-  for (let i = 0; i < 20 && current; i++) {
+  const parentOf = await loadParentMap(db);
+  for (const current of buildGroupChain(parentOf, groupId)) {
     const admins = await db
       .prepare(
         `SELECT u.id, u.email FROM user_group_relations ugr
@@ -216,7 +191,6 @@ export async function getGroupReviewerEmails(db: D1Database, groupId: number): P
     for (const admin of admins.results) {
       if (await hasGroupPermission(db, admin.id, current, 'link.review')) emails.add(admin.email);
     }
-    current = await getParentId(db, current);
   }
   return [...emails];
 }
@@ -311,8 +285,8 @@ export function buildPermissionMap(
   return map;
 }
 
-/** 祖链最大深度（超过该层级的祖先关系不再参与继承） */
-const MAX_CHAIN_DEPTH = 20;
+// 祖链深度不再有硬上限：链的终点由 parent_id 为 NULL 决定（原实现为 MAX_CHAIN_DEPTH = 20，
+// 超过 20 层的关系会被静默丢弃，等于深层组的继承权限无声失效）。
 
 /** 数组分块，避免单条 SQL 的绑定参数超过 D1 上限 */
 export function chunkArray<T>(items: T[], size = 80): T[][] {
@@ -339,15 +313,74 @@ async function loadParentMap(db: D1Database): Promise<Map<number, number | null>
   return parentOf;
 }
 
-/** 由组 id 向父组展开祖链（含自身，最多 MAX_CHAIN_DEPTH 层） */
+/**
+ * 由组 id 向父组展开祖链（含自身），不再有层级硬上限。
+ *
+ * visited 集合同时解决循环父子链（A→B→A）：同一个组在链上只会出现一次，
+ * 第二次遇到即停止。因此循环链既不会死循环，也不会让环内两组沿着环路
+ * 反复「互相继承」——每个组只贡献一次自己的关系记录。
+ */
 function buildGroupChain(parentOf: Map<number, number | null>, groupId: number): number[] {
   const chain: number[] = [];
+  const visited = new Set<number>();
   let current: number | null = groupId;
-  for (let i = 0; i < MAX_CHAIN_DEPTH && current; i++) {
+  while (current !== null && !visited.has(current)) {
+    visited.add(current);
     chain.push(current);
     current = parentOf.get(current) ?? null;
   }
   return chain;
+}
+
+/** 该用户在祖链上是否存在「管理员」关系（按链分块一次查询，不再逐层串行） */
+async function userHasAdminInChain(db: D1Database, userId: number, chainIds: number[]): Promise<boolean> {
+  for (const chunk of chunkArray(chainIds)) {
+    const placeholders = chunk.map(() => '?').join(',');
+    const row = await db
+      .prepare(
+        `SELECT id FROM user_group_relations
+         WHERE user_id = ? AND role = 'admin' AND group_id IN (${placeholders})
+         LIMIT 1`,
+      )
+      .bind(userId, ...chunk)
+      .first();
+    if (row) return true;
+  }
+  return false;
+}
+
+/** 该用户在祖链上是否存在任意成员关系（可见性判断用） */
+async function userHasRelationInChain(db: D1Database, userId: number, chainIds: number[]): Promise<boolean> {
+  for (const chunk of chunkArray(chainIds)) {
+    const placeholders = chunk.map(() => '?').join(',');
+    const row = await db
+      .prepare(
+        `SELECT id FROM user_group_relations
+         WHERE user_id = ? AND group_id IN (${placeholders})
+         LIMIT 1`,
+      )
+      .bind(userId, ...chunk)
+      .first();
+    if (row) return true;
+  }
+  return false;
+}
+
+/** 该域名是否绑定在祖链中的任一组上（域名解绑校验用） */
+async function isDomainBoundInChain(db: D1Database, domainId: number, chainIds: number[]): Promise<boolean> {
+  for (const chunk of chunkArray(chainIds)) {
+    const placeholders = chunk.map(() => '?').join(',');
+    const row = await db
+      .prepare(
+        `SELECT id FROM group_domain_relations
+         WHERE domain_id = ? AND group_id IN (${placeholders})
+         LIMIT 1`,
+      )
+      .bind(domainId, ...chunk)
+      .first();
+    if (row) return true;
+  }
+  return false;
 }
 
 /**

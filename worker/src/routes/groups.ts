@@ -11,7 +11,7 @@
 
 import { Hono } from 'hono';
 import type { Env, JWTPayload } from '../types';
-import { jsonResponse } from '../utils';
+import { jsonResponse, parseIntClamped } from '../utils';
 import { authMiddleware, logAudit } from '../middleware';
 import {
   isGroupAdminOf,
@@ -97,9 +97,12 @@ groups.get('/', async (c) => {
       for (const child of childrenOf.get(gid) || []) stack.push(child);
     }
 
-    // 添加所有祖先，保证树结构可展示
+    // 添加所有祖先，保证树结构可展示。
+    // visited 集合截断循环父子链（A→B→A），链的终点只由数据决定：不再有 20 层静默丢祖先。
+    const visitedAncestors = new Set<number>();
     let cur = byId.get(rel.group_id)?.parent_id ?? null;
-    for (let i = 0; i < 20 && cur; i++) {
+    while (cur !== null && !visitedAncestors.has(cur)) {
+      visitedAncestors.add(cur);
       visible.add(cur);
       cur = byId.get(cur)?.parent_id ?? null;
     }
@@ -228,9 +231,12 @@ groups.get('/:id', async (c) => {
   ).bind(groupId).all();
 
   // 项目组内的短链（返回编辑所需字段，并标记当前用户是否可操作）
-  // 明细只取最近 200 条：总条数单独统计，前端据此提示「仅显示最近 N 条」，
-  // 否则前端拿 detail.links.length 当总数，超过 200 条的组会被少报。
-  const GROUP_LINKS_LIMIT = 200;
+  // 服务端真分页：linksPage（默认 1）/ linksPageSize（默认 20，最大 100），参数统一夹取，
+  // 避免 ?linksPageSize=abc 之类把 NaN 绑进 D1 导致 500。
+  // 注意：这里的 LIMIT/OFFSET 只影响详情展示；权限判定与删除校验里的 COUNT(*) 必须保持全量。
+  const linksPage = parseIntClamped(c.req.query('linksPage'), 1, 1, 1_000);
+  const linksPageSize = parseIntClamped(c.req.query('linksPageSize'), 20, 1, 100);
+  const linksOffset = (linksPage - 1) * linksPageSize;
   const canViewGroupLinks = isSuperAdmin || permissions['link.view.group'] === true;
   const linkTotalRow = await c.env.DB.prepare(
     canViewGroupLinks
@@ -241,6 +247,10 @@ groups.get('/:id', async (c) => {
     .first<{ total: number }>();
   const linksTotal = linkTotalRow?.total || 0;
 
+  // 没有「查看组内短链」权限时只能看到自己创建的：这条过滤必须下推到 SQL，
+  // 否则会「先取一页再在内存里过滤」，导致实际返回条数少于 pageSize、页数与 links_total 对不上。
+  const linksScopeFilter = canViewGroupLinks ? '' : ' AND sl.created_by = ?';
+
   const links = await c.env.DB.prepare(
     `SELECT sl.id, sl.short_code, sl.target_url, sl.name, sl.custom_alias, sl.status,
       sl.redirect_type, sl.created_by, sl.group_id, sl.domain_id, sl.expires_at,
@@ -250,10 +260,10 @@ groups.get('/:id', async (c) => {
      FROM short_links sl
      LEFT JOIN domains d ON sl.domain_id = d.id
      LEFT JOIN users u ON sl.created_by = u.id
-     WHERE sl.group_id = ?
-     ORDER BY sl.created_at DESC
-     LIMIT ${GROUP_LINKS_LIMIT}`
-  ).bind(groupId).all<{ created_by: number }>();
+     WHERE sl.group_id = ?${linksScopeFilter}
+     ORDER BY sl.created_at DESC, sl.id DESC
+     LIMIT ${linksPageSize} OFFSET ${linksOffset}`
+  ).bind(...(canViewGroupLinks ? [groupId] : [groupId, currentUser.user_id])).all<{ created_by: number }>();
 
   // 子组：父组级（成员或管理员）都可查看全部子组
   const subGroups = await c.env.DB.prepare(
@@ -264,10 +274,6 @@ groups.get('/:id', async (c) => {
   // 「配置成员权限」权限才可见，仅有权限覆盖项的普通成员拿不到他人的登录 IP 与权限明细
   const canViewMemberDetail =
     isSuperAdmin || (canManage && permissions['group.member.permission'] === true);
-  // 组内短链列表：没有「查看组内短链」权限时只能看到自己创建的
-  const visibleLinks = canViewGroupLinks
-    ? links.results
-    : links.results.filter((row) => row.created_by === currentUser.user_id);
 
   return jsonResponse({
     group,
@@ -282,7 +288,7 @@ groups.get('/:id', async (c) => {
         : member.group_role,
     })),
     domains: domains.results,
-    links: visibleLinks.map((row) => {
+    links: links.results.map((row) => {
       const own = row.created_by === currentUser.user_id;
       const canEditAny = isSuperAdmin || permissions['link.update.any'] === true;
       const canEditOwn = isSuperAdmin || permissions['link.update.own'] === true;
@@ -295,9 +301,11 @@ groups.get('/:id', async (c) => {
         can_delete: canDeleteAny || (own && canDeleteOwn),
       };
     }),
-    // 组内短链总数与是否被 LIMIT 截断（前端提示「仅显示最近 N 条」用）
+    // 组内短链分页元信息：总数按全量 COUNT(*) 统计，truncated 表示当前页之后还有剩余
     links_total: linksTotal,
-    links_truncated: visibleLinks.length < linksTotal,
+    links_page: linksPage,
+    links_page_size: linksPageSize,
+    links_truncated: linksTotal > linksPage * linksPageSize,
     subGroups: subGroups.results,
     can_manage: canManage,
     // 是否可查看成员 IP / 权限明细（前端据此隐藏敏感信息）
@@ -928,11 +936,21 @@ groups.get('/:id/members/:userId/overview', async (c) => {
     parent_id: number | null;
   }>();
   const groupMap = new Map(allGroups.results.map((g) => [g.id, g]));
-  const pathOf = (id: number, depth = 0): string => {
-    const row = groupMap.get(id);
-    if (!row || depth > 20) return '';
-    const parent = row.parent_id ? pathOf(row.parent_id, depth + 1) : '';
-    return parent ? `${parent} / ${row.name}` : row.name;
+  // 组路径：迭代向上收集祖先，visited 集合保护循环父子链（A→B→A），路径长度只由数据决定。
+  // 不再用 depth > 20 硬截断——旧实现对第 21 层以上的祖先静默返回 ''，深层组的路径展示会丢层级。
+  // 组已被删除（parent_id 指向不存在的行）时与旧实现一致：只展示到断开处为止。
+  const pathOf = (id: number): string => {
+    const names: string[] = [];
+    const visited = new Set<number>();
+    let current: number | null = id;
+    while (current !== null && !visited.has(current)) {
+      visited.add(current);
+      const row = groupMap.get(current);
+      if (!row) break;
+      names.unshift(row.name);
+      current = row.parent_id ?? null;
+    }
+    return names.join(' / ');
   };
 
   type LinkRowOfMember = {

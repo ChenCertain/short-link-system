@@ -16,19 +16,10 @@
   <link rel="mask-icon" href="/favicon.svg" color="#2563eb" />
   <!-- 人机验证脚本按需加载，提前建立连接可减少登录页等待 -->
   <link rel="dns-prefetch" href="https://challenges.cloudflare.com" />
-  <!-- 首屏应用主题：默认跟随系统，避免亮暗切换闪屏 -->
-  <script>
-    (function () {
-      try {
-        var saved = localStorage.getItem('sl_theme_pref');
-        var dark = saved === 'dark' || (saved !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-        document.documentElement.classList.toggle('dark', dark);
-        document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
-      } catch (e) {
-        /* ignore */
-      }
-    })();
-  </script>
+  <!-- 首屏应用主题：默认跟随系统，避免亮暗切换闪屏。
+       放在 public/theme-init.js（同源外链、同步阻塞、构建后仍在根路径 /theme-init.js），
+       这样 index.html 里不再有内联脚本，SPA 的 CSP 才能不放开 script-src 'unsafe-inline'。 -->
+  <script src="/theme-init.js"></script>
 </head>
 <body>
   <div id="root"></div>
