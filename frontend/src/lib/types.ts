@@ -102,8 +102,12 @@ export interface ShortLink {
   review_group_id?: number | null
   /** 是否设置了访问密码（后端不再返回密码哈希本身） */
   has_password?: number
-  /** 列表接口返回：当前用户是否有权修改/删除 */
+  /** 列表接口返回：当前用户是否有权修改/删除（旧接口只给粗粒度标记） */
   can_manage?: boolean
+  /** 列表接口返回：是否可以编辑（缺失时前端回退到 can_manage） */
+  can_edit?: boolean
+  /** 列表接口返回：是否可以删除（缺失时前端回退到 can_manage） */
+  can_delete?: boolean
 }
 
 // 待审核短链（审核列表使用）
@@ -121,9 +125,12 @@ export interface GroupDetail {
   members: GroupMember[]
   domains: Domain[]
   links: GroupLink[]
+  /** 组内短链总数（不受 links 明细条数限制） */
+  links_total?: number
+  /** links 明细是否因条数上限被截断（超出上限时 true） */
+  links_truncated?: boolean
   subGroups: { id: number; name: string; description: string | null }[]
   can_manage: boolean
-  is_super_admin: boolean
   /** 当前用户在该组的有效权限 */
   permissions?: PermissionMap
   /** 是否可查看成员 IP / 权限明细（后端按权限裁剪） */
@@ -250,6 +257,25 @@ export interface UserGroupItem {
   group_permissions?: PermissionMap
 }
 
+/** 用户详情 / 用户短链分页接口返回的短链概览（后端只 SELECT 这些字段） */
+export interface UserLinkBrief {
+  id: number
+  short_code: string
+  target_url: string
+  name: string
+  status: 'active' | 'disabled' | 'expired'
+  click_count: number
+  created_at: number
+  custom_alias: string | null
+  redirect_type: number
+  expires_at: number | null
+  domain_id: number | null
+  group_id: number | null
+  review_status: ReviewStatus
+  domain_name?: string | null
+  group_name?: string | null
+}
+
 /** 用户详情（超级管理员 / 本人） */
 export interface UserDetail {
   user: UserItem & {
@@ -262,7 +288,8 @@ export interface UserDetail {
   }
   groups: UserGroupItem[]
   link_summary: { total: number; active: number; clicks: number }
-  links: (ShortLink & { group_name?: string | null })[]
+  /** 该用户最近创建的短链（最多 10 条） */
+  links?: UserLinkBrief[]
   logs: AuditLog[]
   ips: { ip: string; count: number; last_seen: number; location?: string | null }[]
   is_self: boolean
@@ -278,7 +305,6 @@ export interface MemberOverview {
   groups: UserGroupItem[]
   link_summary: { total: number; active: number; clicks: number }
   links: (ShortLink & { group_name?: string | null })[]
-  scope_group_ids: number[] | null
 }
 
 export interface InitStatus {

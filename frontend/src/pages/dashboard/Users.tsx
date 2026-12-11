@@ -33,7 +33,8 @@ import { useAuth } from '@/contexts/AuthContext'
 import { actionLabel, describeDetail, targetTypeLabel } from '@/lib/audit'
 import { flattenGroupTree } from '@/lib/groups'
 import { GLOBAL_PERMISSION_DEFS } from '@/lib/permissions'
-import { formatDateTime, ROLE_LABELS } from '@/lib/utils'
+import { buildShortUrl, formatDateTime, ROLE_LABELS } from '@/lib/utils'
+import { useDebouncedValue } from '@/lib/useDebouncedValue'
 
 type DetailTab = 'overview' | 'links' | 'logs' | 'permissions'
 
@@ -141,6 +142,8 @@ export default function Users() {
 
   const pageSize = 20
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  // 搜索防抖：逐字上屏时不要每个字符都打一次接口
+  const debouncedSearch = useDebouncedValue(search, 300)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -149,12 +152,17 @@ export default function Users() {
       const data = await usersApi.list({
         page,
         pageSize,
-        search,
+        search: debouncedSearch,
         groupId: filterGroupId || undefined,
         groupRole: filterGroupRole || undefined,
         role: filterRole || undefined,
         status: filterStatus || undefined,
       })
+      // 末页被删空时自动回退一页，避免停在「暂无用户」且分页条消失
+      if (data.users.length === 0 && page > 1 && data.total > 0) {
+        setPage((prev) => Math.max(1, prev - 1))
+        return
+      }
       setUsers(data.users)
       setTotal(data.total)
     } catch (err) {
@@ -162,7 +170,7 @@ export default function Users() {
     } finally {
       setLoading(false)
     }
-  }, [page, search, filterGroupId, filterGroupRole, filterRole, filterStatus])
+  }, [page, debouncedSearch, filterGroupId, filterGroupRole, filterRole, filterStatus])
 
   useEffect(() => {
     void load()
@@ -384,7 +392,7 @@ export default function Users() {
           <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
             共 {total} 位用户 · 具备「用户管理」权限的账号可创建普通用户，项目组成员在项目组内设置
           </p>
-          <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">
+          <p className="mt-1 text-xs text-gray-400 dark:text-gray-400">
             最高权限账户（站点初始化时创建的超级管理员）可以管理其他超级管理员，其他超级管理员不能修改或移除它
           </p>
         </div>
@@ -696,6 +704,8 @@ export default function Users() {
             <Label htmlFor="u-name">姓名 *</Label>
             <Input
               id="u-name"
+              aria-invalid={!!createError}
+              aria-describedby={createError ? 'user-create-error' : undefined}
               value={createForm.name}
               onChange={(e) => setCreateForm({ ...createForm, name: e.target.value })}
               placeholder="用户姓名"
@@ -706,6 +716,8 @@ export default function Users() {
             <Input
               id="u-email"
               type="email"
+              aria-invalid={!!createError}
+              aria-describedby={createError ? 'user-create-error' : undefined}
               value={createForm.email}
               onChange={(e) => setCreateForm({ ...createForm, email: e.target.value })}
               placeholder="user@example.com"
@@ -717,6 +729,8 @@ export default function Users() {
               id="u-password"
               type="password"
               placeholder="留空则由用户首次登录时自行设置"
+              aria-invalid={!!createError}
+              aria-describedby={createError ? 'user-create-error' : undefined}
               value={createForm.password}
               onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
             />
@@ -807,7 +821,8 @@ export default function Users() {
             </div>
           )}
 
-          {createError && <ErrorText>{createError}</ErrorText>}
+          {/* 错误文案 id 与上方字段的 aria-describedby 对应 */}
+          <div id="user-create-error">{createError && <ErrorText>{createError}</ErrorText>}</div>
         </form>
       </Modal>
 
@@ -836,6 +851,8 @@ export default function Users() {
             <Label htmlFor="e-name">姓名</Label>
             <Input
               id="e-name"
+              aria-invalid={!!editError}
+              aria-describedby={editError ? 'user-edit-error' : undefined}
               value={editForm.name}
               onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
             />
@@ -911,11 +928,14 @@ export default function Users() {
             <Input
               id="e-password"
               type="password"
+              aria-invalid={!!editError}
+              aria-describedby={editError ? 'user-edit-error' : undefined}
               value={editForm.password}
               onChange={(e) => setEditForm({ ...editForm, password: e.target.value })}
             />
           </div>
-          {editError && <ErrorText>{editError}</ErrorText>}
+          {/* 错误文案 id 与姓名 / 密码字段的 aria-describedby 对应 */}
+          <div id="user-edit-error">{editError && <ErrorText>{editError}</ErrorText>}</div>
         </form>
       </Modal>
 
@@ -1105,8 +1125,8 @@ export default function Users() {
                                 </p>
                                 <p className="truncate text-xs text-gray-500 dark:text-gray-400">{l.name || '（未命名）'}</p>
                                 {/* 移动端：在短链单元格下方补充目标、归属组与点击数 */}
-                                <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-500 sm:hidden" title={l.target_url}>{l.target_url}</p>
-                                <p className="truncate text-xs text-gray-400 dark:text-gray-500 sm:hidden">
+                                <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-400 sm:hidden" title={l.target_url}>{l.target_url}</p>
+                                <p className="truncate text-xs text-gray-400 dark:text-gray-400 sm:hidden">
                                   归属组：{l.group_name || '个人'} · {l.click_count} 次访问
                                 </p>
                               </td>
@@ -1136,13 +1156,7 @@ export default function Users() {
                                 <div className="flex items-center justify-end gap-1">
                                   <button
                                     onClick={() =>
-                                      window.open(
-                                        l.domain_name
-                                          ? `https://${l.domain_name}/${l.short_code}`
-                                          : `${window.location.origin}/${l.short_code}`,
-                                        '_blank',
-                                        'noopener',
-                                      )
+                                      window.open(buildShortUrl(l.domain_name, l.short_code), '_blank', 'noopener')
                                     }
                                     className="rounded-md p-1.5 text-gray-400 hover:bg-gray-100 hover:text-brand-600 dark:hover:bg-gray-800"
                                     title="打开短链"

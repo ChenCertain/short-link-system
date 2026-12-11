@@ -51,6 +51,12 @@ export default function Domains() {
   const [deleting, setDeleting] = useState<Domain | null>(null)
   const [deleteLoading, setDeleteLoading] = useState(false)
 
+  // 停用 / 设为默认域名影响面大，需要二次确认
+  const [statusTarget, setStatusTarget] = useState<Domain | null>(null)
+  const [statusLoading, setStatusLoading] = useState(false)
+  const [defaultTarget, setDefaultTarget] = useState<Domain | null>(null)
+  const [defaultLoading, setDefaultLoading] = useState(false)
+
   const load = useCallback(async () => {
     setLoading(true)
     setError('')
@@ -116,22 +122,30 @@ export default function Domains() {
   }
 
   const handleSetDefault = async (d: Domain) => {
+    setDefaultLoading(true)
     try {
       await domainsApi.update(d.id, { is_default_short_link: true })
       show('已设为默认短链域名', 'success')
+      setDefaultTarget(null)
       void load()
     } catch (err) {
       show((err as Error).message, 'error')
+    } finally {
+      setDefaultLoading(false)
     }
   }
 
   const handleToggleStatus = async (d: Domain) => {
+    setStatusLoading(true)
     try {
       await domainsApi.update(d.id, { status: d.status === 'active' ? 'disabled' : 'active' })
       show(d.status === 'active' ? '域名已停用' : '域名已启用', 'success')
+      setStatusTarget(null)
       void load()
     } catch (err) {
       show((err as Error).message, 'error')
+    } finally {
+      setStatusLoading(false)
     }
   }
 
@@ -231,7 +245,7 @@ export default function Domains() {
                     </Button>
                   )}
                   {d.status !== 'pending_verification' && (
-                    <Button variant="ghost" size="sm" onClick={() => handleToggleStatus(d)}>
+                    <Button variant="ghost" size="sm" onClick={() => setStatusTarget(d)}>
                       {d.status === 'active' ? '停用' : '启用'}
                     </Button>
                   )}
@@ -247,7 +261,7 @@ export default function Domains() {
                   </button>
                   {d.is_default_short_link !== 1 && (
                     <button
-                      onClick={() => handleSetDefault(d)}
+                      onClick={() => setDefaultTarget(d)}
                       className="rounded-md p-1.5 text-gray-400 hover:bg-gray-100 hover:text-amber-600 dark:hover:bg-gray-800"
                       title="设为默认短链域名"
                     >
@@ -435,6 +449,34 @@ export default function Domains() {
         loading={deleteLoading}
         onCancel={() => setDeleting(null)}
         onConfirm={handleDelete}
+      />
+
+      {/* 停用域名：该域名下所有短链立即不可通过该域名访问，需二次确认 */}
+      <ConfirmDialog
+        open={!!statusTarget}
+        title={statusTarget?.status === 'active' ? '停用域名' : '启用域名'}
+        description={
+          statusTarget?.status === 'active'
+            ? `停用「${statusTarget?.domain}」后，通过该域名访问的短链会立即失效，确认继续？`
+            : `确认启用域名「${statusTarget?.domain}」？`
+        }
+        confirmText={statusTarget?.status === 'active' ? '确认停用' : '确认启用'}
+        variant={statusTarget?.status === 'active' ? 'danger' : 'primary'}
+        loading={statusLoading}
+        onCancel={() => setStatusTarget(null)}
+        onConfirm={() => statusTarget && void handleToggleStatus(statusTarget)}
+      />
+
+      {/* 设为默认域名：影响之后所有新建短链的默认域名 */}
+      <ConfirmDialog
+        open={!!defaultTarget}
+        title="设为默认短链域名"
+        description={`确认把「${defaultTarget?.domain}」设为平台默认短链域名？之后新建且未指定域名的短链都会使用它。`}
+        confirmText="确认设为默认"
+        variant="primary"
+        loading={defaultLoading}
+        onCancel={() => setDefaultTarget(null)}
+        onConfirm={() => defaultTarget && void handleSetDefault(defaultTarget)}
       />
     </div>
   )

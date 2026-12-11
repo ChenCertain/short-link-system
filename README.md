@@ -126,6 +126,7 @@
 ```
 .
 ├── frontend/            # React 前端（Vite 构建到 frontend/dist）
+│   ├── .env.example     # 前端可选变量模板（VITE_API_BASE）
 │   ├── public/          # 静态资源（favicon.svg）
 │   └── src/
 │       ├── components/  # Layout、Logo、UI 组件、守卫、Toast 等
@@ -133,13 +134,14 @@
 │       ├── contexts/    # 认证上下文
 │       └── lib/         # API 封装、类型、工具函数
 ├── worker/              # Cloudflare Worker 后端
-│   ├── src/routes/      # auth / users / groups / links / stats / audit / domains / profile
+│   ├── src/routes/      # auth / users / profile / groups / members / domains / links / stats / config / audit / redirect
 │   ├── src/services/    # 邮件发送（SMTP over TCP Sockets）
 │   ├── src/permissions.ts
 │   └── wrangler.toml    # 模板配置（仅含占位符，不含密钥）
 ├── migrations/          # D1 数据库迁移（0001 ~ 0011）
 ├── scripts/             # 构建期配置生成脚本（多实例部署）
 ├── docs/screenshots/    # README 界面预览图
+├── .env.example         # 环境变量键名清单（三处归属：构建期 / Worker 运行时 / 前端 VITE_）
 └── DEPLOY.md            # 完整部署指南
 ```
 
@@ -157,9 +159,9 @@ npm install
 
 **① 构建期配置（会写进部署配置）**
 
-只有 D1 数据库 ID 与 KV 命名空间 ID。使用 Git 自动构建时，在 Cloudflare 项目的**构建变量**里配置
-`D1_DATABASE_ID`、`KV_NAMESPACE_ID`（必填），构建时由 `npm run build:config` 生成本实例专属配置；
-本地手动部署则直接编辑 `worker/wrangler.toml`。
+必填只有 D1 数据库 ID 与 KV 命名空间 ID；另有 `WORKER_NAME`（Worker 名）与 `D1_DATABASE_NAME`（数据库名，默认 `short-link-db`）两个可选变量。
+使用 Git 自动构建时，在 Cloudflare 项目的**构建变量**里配置 `D1_DATABASE_ID`、`KV_NAMESPACE_ID`（必填），
+构建时由 `npm run build:config` 生成本实例专属配置；本地手动部署则直接编辑 `worker/wrangler.toml`。
 
 **② 运行时配置（不写入仓库）**
 
@@ -184,6 +186,10 @@ npm run db:migrate
 npm run db:migrate:remote
 ```
 
+> `npm run db:migrate:remote` 读取的是 `worker/wrangler.build.toml`——该文件被 `.gitignore` 忽略，只由
+> `npm run build:config` 生成。所以远程迁移前要先设置 `D1_DATABASE_ID`、`KV_NAMESPACE_ID` 并跑一次
+> `npm run build:config`，完整顺序见 [部署指南](./DEPLOY.md) 第 6 步。
+
 ### 4. 本地开发
 
 ```bash
@@ -194,11 +200,15 @@ npm run dev:frontend   # 终端 2：前端（http://localhost:5173，已代理 /
 ### 5. 构建与部署
 
 ```bash
-npm run build    # 构建前端 + 打包 Worker（本地自检用）
+npm run build    # 构建前端（vite build）+ 检查 Worker 类型（tsc --noEmit）
+npm run check    # 只做 worker 与 frontend 的 TypeScript 类型检查
 ```
 
+> `npm run build:worker` 只是 `tsc --noEmit`，**不产出 Worker 打包文件**；真正的 Worker 打包发生在 `wrangler deploy` 时。
+
 部署方式二选一：**Git 自动构建**（push 后由 Cloudflare 构建并部署，见 [部署指南](./DEPLOY.md)），
-或本地手动 `wrangler deploy`。手动部署前记得先把运行时变量配置到 Worker，详见下方「环境变量」。
+或本地手动部署：`npm run deploy:ci`（等价于 `npm run build:config` + `cd worker && npx wrangler deploy --config wrangler.build.toml`）。
+手动部署前记得先把运行时变量配置到 Worker，详见下方「环境变量」。
 
 ## 环境变量
 
@@ -210,6 +220,7 @@ npm run build    # 构建前端 + 打包 Worker（本地自检用）
 | `DB` | D1 数据库绑定 |
 | `KV` | KV 命名空间绑定 |
 | `JWT_SECRET` | JWT 签名密钥（密钥类型，必填） |
+| `INIT_TOKEN` | 可选、**生产建议必配**：首次初始化令牌（Secret）。配置后 `/api/auth/init` 与 `send-code(purpose=init_admin)` 必须携带一致的令牌（请求体 `init_token` 字段或 `X-Init-Token` 头），否则返回 403 `INIT_TOKEN_REQUIRED`；**配置后初始化页需携带令牌，可用 curl 或页面扩展（注入请求头）完成**；留空＝不校验（与旧版行为一致）。生成方式：`openssl rand -hex 32` |
 | `TURNSTILE_SITE_KEY` | Turnstile 站点密钥（公开值；与 Secret Key 需**成对配置**，只配 Secret 会导致后端要求验证而前端不渲染） |
 | `TURNSTILE_SECRET_KEY` | Turnstile 密钥（Secret，启用时必填） |
 | `SMTP_HOST` / `SMTP_PORT` | SMTP 地址与端口（推荐 465 SSL 直连，587 走 STARTTLS 兼容性较差） |
@@ -217,17 +228,76 @@ npm run build    # 构建前端 + 打包 Worker（本地自检用）
 | `SMTP_FROM` | 发件人地址，留空时回退为 `SMTP_USER` |
 | `PAGES_DOMAIN` | 本实例访问域名（用于短链地址展示与 DNS 指引） |
 | `WORKER_HOST` | 本 Worker 的 `workers.dev` 域名（留空时自动从请求推断） |
-| `RATE_LIMIT_LOGIN_FAIL_MAX` / `RATE_LIMIT_LOGIN_FAIL_WINDOW` | 可选：同一 IP 在窗口（秒）内允许的登录 / 设置密码 / 初始化验证失败次数，默认 `10` 次 / `900` 秒，超限返回 429 |
+| `CORS_ALLOWED_ORIGINS` | 可选：允许跨域调用的来源白名单（逗号分隔、精确匹配，如 `https://a.example.com,https://b.example.com`）。默认留空＝只允许同源；前后端同域部署无需配置 |
+| `RATE_LIMIT_LOGIN_FAIL_MAX` / `RATE_LIMIT_LOGIN_FAIL_WINDOW` | 可选：同一 IP 在窗口（秒）内、**同一入口**允许的失败次数，**按入口独立计数**（登录 / 发码时的口令校验 / 首次设置密码 / 首次初始化各一个桶，互不影响），默认 `10` 次 / `900` 秒，超限返回 429 |
 | `RATE_LIMIT_SEND_IP_MAX` / `RATE_LIMIT_SEND_IP_WINDOW` | 可选：同一 IP 在窗口（秒）内允许发送验证码的次数，默认 `20` 次 / `600` 秒，超限返回 429 |
 
-> 本地开发可把敏感变量写入 `worker/.dev.vars`，该文件已被 `.gitignore` 忽略。
+> 本地开发可把敏感变量写入 `worker/.dev.vars`（键名与本表一致，该文件已被 `.gitignore` 忽略）。
+
+#### 初始化令牌（`INIT_TOKEN`）
+
+数据库迁移跑完、但站长还没做首次初始化之前，`/init` 是开放的：不配令牌，任何能访问站点的人都可以用自己的邮箱抢先初始化，成为最高权限账户（`users.is_root = 1`）。生产环境建议配置 `INIT_TOKEN` 把这段窗口关掉。
+
+- 生效范围：`POST /api/auth/init` 与 `POST /api/auth/send-code`（`purpose=init_admin`）两个接口；
+- 传递方式：请求体 `init_token` 字段，或 `X-Init-Token` 请求头（两者都写时以请求体为准），服务端用定时安全比较；
+- 失败响应：`403 {"error":"初始化令牌无效或缺失","code":"INIT_TOKEN_REQUIRED"}`，并写入审计日志（`init_failed / init_token_invalid`）；
+- 留空、或值以 `REPLACE_WITH` 开头 → 视为未配置，行为与旧版本一致（不校验）；
+- 生成建议：`openssl rand -hex 32`，在 Cloudflare 里选「密钥 / Secret」类型。
+
+**配置后初始化页需携带令牌**，而 `/init` 页面目前没有令牌输入框，两种做法：
+
+1. 用 curl 直接调接口完成首次初始化（推荐，先做第 1 步发码、再第 2 步提交）：
+
+```bash
+export HOST='https://你的域名'
+export INIT_TOKEN='你配置的令牌'
+
+# 1) 发送初始化验证码
+curl -sS "$HOST/api/auth/send-code" \
+  -H 'Content-Type: application/json' \
+  -H "X-Init-Token: $INIT_TOKEN" \
+  -d '{"email":"admin@example.com","purpose":"init_admin","turnstile_token":""}'
+
+# 2) 用邮件里的 6 位验证码提交初始化（密码至少 8 位）
+curl -sS "$HOST/api/auth/init" \
+  -H 'Content-Type: application/json' \
+  -H "X-Init-Token: $INIT_TOKEN" \
+  -d '{"email":"admin@example.com","password":"换成你的密码","name":"管理员","verify_code":"123456","turnstile_token":""}'
+```
+
+2. 或在浏览器里用扩展（如 ModHeader）给 `/api/auth/*` 请求追加 `X-Init-Token: <令牌>` 头，再照常点页面上的按钮。
+
+> 若同时启用了 Turnstile，`turnstile_token` 必须是真实 token，curl 无法凭空生成：可先临时留空 `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` 完成初始化，再配回 Turnstile。
+
+### 构建期变量（Cloudflare Build variables）
+
+| 变量 | 必填 | 说明 |
+|------|------|------|
+| `D1_DATABASE_ID` | ✅ | D1 数据库 ID，写入生成配置的 `database_id` |
+| `KV_NAMESPACE_ID` | ✅ | KV 命名空间 ID，写入生成配置的 `id` |
+| `WORKER_NAME` | 可选 | Worker 名称，不填则沿用 `wrangler.toml` 里的 `short-link-system` |
+| `D1_DATABASE_NAME` | 可选 | D1 数据库名，不填则沿用 `short-link-db` |
+
+### 前端变量（`VITE_`，可选）
+
+| 变量 | 说明 |
+|------|------|
+| `VITE_API_BASE` | 接口基地址前缀。留空（默认）走同源 `/api`；仅在前后端分离部署时填写，如 `https://api.example.com`（末尾斜杠会自动去掉） |
+
+前端变量写在 `frontend/.env`（Vite 只读前端目录下的 `.env*` 文件），变量名模板见 `frontend/.env.example`；
+`frontend/.env` 已被 `.gitignore` 忽略，`frontend/.env.example` 会提交到仓库且不含任何真实值。
+
+> 三处变量（构建期 / Worker 运行时 / 前端 `VITE_`）的键名清单另见仓库根目录的 [`.env.example`](./.env.example)；
+> 该文件只是清单与归属说明，Worker 的运行时变量并不从 `.env` 读取（线上在 Cloudflare 控制台、本地在 `worker/.dev.vars`）。
 
 ## 安全提示
 
 - 本仓库只包含代码，**不含任何数据库、日志、邮箱或密钥**；`worker/.dev.vars`、`worker/wrangler.build.toml`、`.wrangler/`、`frontend/dist/` 均已被 `.gitignore` 忽略，请勿提交。
-- `JWT_SECRET`、`SMTP_PASS`、`TURNSTILE_SECRET_KEY` 通过 Cloudflare Secret 配置，不要写进 `wrangler.toml` 或源码。
+- `JWT_SECRET`、`SMTP_PASS`、`TURNSTILE_SECRET_KEY`、`INIT_TOKEN` 通过 Cloudflare Secret 配置，不要写进 `wrangler.toml` 或源码。
 - 未配置 SMTP 时接口不会返回验证码（只有 `localhost` 本地调试会自动填充），线上请先配好邮箱，否则无法登录或初始化管理员。
-- 登录相关接口内置 **IP 维度限流**：同一 IP 在窗口期内失败次数或发码次数超限时返回 429，成功登录会清零失败计数。阈值见上表 `RATE_LIMIT_*` 变量。限流按 IP 计数，不会因他人恶意尝试而锁死某个账户。
+- **上线到首次初始化之间是最危险的空窗**：不配 `INIT_TOKEN` 时，任何人都能先用自己的邮箱把最高权限账户抢注掉。生产环境请先配 `INIT_TOKEN` 再公开访问域名。
+- 登录相关接口内置 **IP 维度限流**：失败次数**按入口独立计数**（登录 / 发码时的口令校验 / 首次设置密码 / 首次初始化各自一个桶），同一 IP 在某个入口的窗口期内失败超限即返回 429；成功登录只清空「登录」这一个入口的计数，不会顺带重置发码额度。每个入口另有一条按失败上限 × 4 推导的请求量上限用于压并发洪水。阈值见上表 `RATE_LIMIT_*` 变量。限流按 IP 计数，不会因他人恶意尝试而锁死某个账户。
+- 短链**下线时效**：驳回 / 停用 / 删除 / 域名停用会写入 120 秒的下线标记（KV 墓碑），跳转侧先读标记再读缓存，因此对后续请求立即生效；Cloudflare KV 跨边缘节点的写入复制是平台约束（通常 ≤60 秒），期间仍由 D1 的状态校验兜底，最坏情况按「≤60 秒内全部边缘一致」评估。
 - 发现安全问题请通过 Issue 反馈，避免直接公开可复现的利用细节。
 
 ## 参与贡献

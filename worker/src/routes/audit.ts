@@ -49,8 +49,10 @@ audit.get('/', requireGlobalPermission('audit.view'), async (c) => {
   let list: { results: unknown[] };
   try {
     list = await c.env.DB.prepare(listSql).bind(...params, pageSize, offset).all();
-  } catch {
-    // 迁移 0008 未执行时降级为不含归属地的查询
+  } catch (err) {
+    // 仅当迁移 0008 未执行（缺 location 列）时降级为不含归属地的查询；
+    // 其它错误必须向上抛出，否则会被伪装成「归属地为空」并再次失败，排障信息全丢。
+    if (!/no such column/i.test(String(err))) throw err;
     list = await c.env.DB.prepare(listSql.replace(', al.location', ', NULL AS location'))
       .bind(...params, pageSize, offset)
       .all();

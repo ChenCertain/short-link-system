@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { AUTHOR_NAME, copyrightText } from '@/lib/brand'
 import { SourceLink } from '@/components/SourceLink'
@@ -57,12 +57,26 @@ export default function Layout() {
   const navigate = useNavigate()
   const location = useLocation()
   const scrollRef = useRef<HTMLDivElement>(null)
+  const menuButtonRef = useRef<HTMLButtonElement>(null)
   const [mobileOpen, setMobileOpen] = useState(false)
 
   // 左侧导航固定、仅右侧内容区滚动，切换页面时需要把内容区滚回顶部
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: 0 })
   }, [location.pathname])
+
+  // 移动端抽屉：Esc 关闭，关闭后把焦点还给触发按钮（键盘用户不会「丢失焦点」）
+  useEffect(() => {
+    if (!mobileOpen) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMobileOpen(false)
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown)
+      menuButtonRef.current?.focus()
+    }
+  }, [mobileOpen])
 
   const isSuperAdmin = user?.role === 'super_admin'
   const isGroupAdmin = !!user?.managed_group_ids?.length
@@ -101,6 +115,9 @@ export default function Layout() {
 
       {/* 侧边栏 */}
       <aside
+        role={mobileOpen ? 'dialog' : undefined}
+        aria-modal={mobileOpen ? true : undefined}
+        aria-label={mobileOpen ? '主导航菜单' : undefined}
         className={cn(
           'fixed inset-y-0 left-0 z-40 flex w-64 flex-col border-r border-gray-200 bg-white transition-transform dark:border-gray-800 dark:bg-gray-900 lg:static lg:translate-x-0',
           mobileOpen ? 'translate-x-0' : '-translate-x-full',
@@ -180,9 +197,11 @@ export default function Layout() {
         {/* 移动端菜单入口（桌面端不显示顶部条幅） */}
         <div className="sticky top-0 z-20 flex items-center gap-3 border-b border-gray-200 bg-white/80 px-4 py-2 backdrop-blur dark:border-gray-800 dark:bg-gray-900/80 lg:hidden">
           <button
+            ref={menuButtonRef}
             className="rounded-md p-2 text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800"
             onClick={() => setMobileOpen(true)}
             aria-label="打开菜单"
+            aria-expanded={mobileOpen}
           >
             <Menu className="h-5 w-5" />
           </button>
@@ -190,7 +209,7 @@ export default function Layout() {
         <main className="flex-1 p-4 lg:p-6">
           <Outlet />
         </main>
-        <footer className="border-t border-gray-200 px-4 py-4 text-center text-[11px] leading-5 text-gray-400 dark:border-gray-800 dark:text-gray-500">
+        <footer className="border-t border-gray-200 px-4 py-4 text-center text-[11px] leading-5 text-gray-400 dark:border-gray-800 dark:text-gray-400">
           <p>作者：{AUTHOR_NAME}</p>
           <p>{copyrightText()}</p>
           <p>

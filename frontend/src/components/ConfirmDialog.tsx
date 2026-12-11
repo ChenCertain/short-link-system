@@ -30,6 +30,9 @@ export function ConfirmDialog({
     <Modal
       open={open}
       onClose={onCancel}
+      // 请求进行中不允许通过遮罩 / 关闭按钮 / Esc 关掉弹窗：
+      // 否则用户会以为「取消了」，实际删除请求仍在执行。
+      closeDisabled={loading}
       title={title}
       footer={
         <>

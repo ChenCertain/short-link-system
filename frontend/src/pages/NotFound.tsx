@@ -1,4 +1,4 @@
-﻿import { useEffect } from 'react'
+import { useEffect } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { AUTHOR_NAME, copyrightText } from '@/lib/brand'
 import { SourceLink } from '@/components/SourceLink'
@@ -160,7 +160,7 @@ export default function NotFound() {
           className="mt-12 w-full border-t border-dashed border-gray-200 pt-8 dark:border-gray-800"
           style={{ animation: 'sl-fade-up 0.6s ease-out 0.24s both' }}
         >
-          <p className="mb-4 text-xs font-medium uppercase tracking-widest text-gray-400 dark:text-gray-500">
+          <p className="mb-4 text-xs font-medium uppercase tracking-widest text-gray-400 dark:text-gray-400">
             或者从这里开始
           </p>
           <div className="grid gap-3 sm:grid-cols-3">

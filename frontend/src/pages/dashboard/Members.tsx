@@ -32,7 +32,7 @@ import { PermissionEditor } from '@/components/PermissionEditor'
 import { useToast } from '@/components/Toast'
 import { GROUP_PERMISSION_DEFS, defaultPermissionMap, diffFromDefaults } from '@/lib/permissions'
 import type { PermissionMap, ProjectGroup, ShortLink } from '@/lib/types'
-import { formatDateTime } from '@/lib/utils'
+import { buildShortUrl, formatDateTime } from '@/lib/utils'
 
 /** 成员管理：组管理员 / 超级管理员在「自己管理的项目组」内统一管理成员 */
 export default function Members() {
@@ -76,6 +76,8 @@ export default function Members() {
   const [deletingLink, setDeletingLink] = useState<ShortLink | null>(null)
   const [linkDeleteLoading, setLinkDeleteLoading] = useState(false)
   const memberLinkPageSize = 10
+  // 成员列表纯前端分页：单组人数多时一次渲染数百行会明显卡顿
+  const memberPageSize = 50
 
   // 创建用户（仅管理范围内）
   const [createOpen, setCreateOpen] = useState(false)
@@ -172,6 +174,24 @@ export default function Members() {
       (member) => member.name.toLowerCase().includes(kw) || member.email.toLowerCase().includes(kw),
     )
   }, [current, keyword])
+
+  // 成员分页（纯前端，不改接口）：超过 memberPageSize 人时展示分页控件
+  const [memberPage, setMemberPage] = useState(1)
+  const memberTotalPages = Math.max(1, Math.ceil(members.length / memberPageSize))
+  const pagedMembers = useMemo(
+    () => members.slice((memberPage - 1) * memberPageSize, memberPage * memberPageSize),
+    [members, memberPage, memberPageSize],
+  )
+
+  // 切换项目组或改搜索词后回到第一页
+  useEffect(() => {
+    setMemberPage(1)
+  }, [selectedId, keyword])
+
+  // 成员被移除 / 搜索导致页数变少时，把页码收敛到合法范围
+  useEffect(() => {
+    if (memberPage > memberTotalPages) setMemberPage(memberTotalPages)
+  }, [memberPage, memberTotalPages])
 
   const loadCandidates = useCallback(async (groupId: number, search: string) => {
     setCandidateLoading(true)
@@ -397,7 +417,7 @@ export default function Members() {
             ? '查看并管理全部项目组的成员：添加 / 移除成员、设置组管理员、逐项配置成员权限'
             : '管理你负责的项目组成员：添加 / 移除成员、设置子组管理员、逐项配置成员权限'}
         </p>
-        <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">
+        <p className="mt-1 text-xs text-gray-400 dark:text-gray-400">
           同级组管理员之间不能互相调整身份或权限，需要由上级管理员或超级管理员处理
         </p>
       </div>
@@ -468,6 +488,7 @@ export default function Members() {
               description={keyword ? '没有匹配的成员，试试其他关键词' : current?.can_set_role ? '点击「添加成员」把用户加入该组' : '该组还没有成员'}
             />
           ) : (
+            <>
             <div className="overflow-x-auto">
               <table className="w-full text-sm md:min-w-[760px]">
                 <thead className="bg-gray-50 text-left text-xs uppercase tracking-wide text-gray-500 dark:bg-gray-800/50 dark:text-gray-400">
@@ -481,7 +502,7 @@ export default function Members() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {members.map((member) => (
+                  {pagedMembers.map((member) => (
                     <tr key={member.id} className="hover:bg-gray-50 dark:hover:bg-gray-800/40">
                       <td className="px-4 py-3">
                         <p className="font-medium text-gray-900 dark:text-gray-100">
@@ -603,6 +624,32 @@ export default function Members() {
                 </tbody>
               </table>
             </div>
+            {members.length > memberPageSize && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 px-4 py-3 text-sm dark:border-gray-800">
+                <span className="text-gray-500 dark:text-gray-400">
+                  共 {members.length} 人 · 第 {memberPage} / {memberTotalPages} 页
+                </span>
+                <div className="flex gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={memberPage <= 1}
+                    onClick={() => setMemberPage((p) => Math.max(1, p - 1))}
+                  >
+                    上一页
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={memberPage >= memberTotalPages}
+                    onClick={() => setMemberPage((p) => Math.min(memberTotalPages, p + 1))}
+                  >
+                    下一页
+                  </Button>
+                </div>
+              </div>
+            )}
+            </>
           )}
         </Card>
       )}
@@ -757,12 +804,15 @@ export default function Members() {
         }
       >
         <div className="space-y-3">
-          {createError && <ErrorText>{createError}</ErrorText>}
+          {/* 错误文案 id 与姓名 / 邮箱 / 密码字段的 aria-describedby 对应 */}
+          <div id="member-create-error">{createError && <ErrorText>{createError}</ErrorText>}</div>
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <Label htmlFor="c-name">姓名</Label>
               <Input
                 id="c-name"
+                aria-invalid={!!createError}
+                aria-describedby={createError ? 'member-create-error' : undefined}
                 value={createForm.name}
                 onChange={(e) => setCreateForm({ ...createForm, name: e.target.value })}
                 placeholder="用户姓名"
@@ -773,6 +823,8 @@ export default function Members() {
               <Input
                 id="c-email"
                 type="email"
+                aria-invalid={!!createError}
+                aria-describedby={createError ? 'member-create-error' : undefined}
                 value={createForm.email}
                 onChange={(e) => setCreateForm({ ...createForm, email: e.target.value })}
                 placeholder="name@example.com"
@@ -784,6 +836,8 @@ export default function Members() {
             <Input
               id="c-password"
               type="password"
+              aria-invalid={!!createError}
+              aria-describedby={createError ? 'member-create-error' : undefined}
               value={createForm.password}
               onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
               placeholder="至少 8 位；留空则用户通过邮箱验证码自行设置"
@@ -957,8 +1011,8 @@ export default function Members() {
                         </p>
                         <p className="truncate text-xs text-gray-500 dark:text-gray-400">{link.name || '（未命名）'}</p>
                         {/* 移动端：在短链单元格下方补充目标与归属组 */}
-                        <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-500 sm:hidden" title={link.target_url}>{link.target_url}</p>
-                        <p className="truncate text-xs text-gray-400 dark:text-gray-500 sm:hidden">归属组：{link.group_name || '个人'}</p>
+                        <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-400 sm:hidden" title={link.target_url}>{link.target_url}</p>
+                        <p className="truncate text-xs text-gray-400 dark:text-gray-400 sm:hidden">归属组：{link.group_name || '个人'}</p>
                       </td>
                       <td className="hidden max-w-[180px] px-3 py-2 sm:table-cell">
                         <span className="block truncate text-xs text-gray-600 dark:text-gray-400" title={link.target_url}>
@@ -985,13 +1039,7 @@ export default function Members() {
                         <div className="flex items-center justify-end gap-1">
                           <button
                             onClick={() =>
-                              window.open(
-                                link.domain_name
-                                  ? `https://${link.domain_name}/${link.short_code}`
-                                  : `${window.location.origin}/${link.short_code}`,
-                                '_blank',
-                                'noopener',
-                              )
+                              window.open(buildShortUrl(link.domain_name, link.short_code), '_blank', 'noopener')
                             }
                             className="rounded-md p-1.5 text-gray-400 hover:bg-gray-100 hover:text-brand-600 dark:hover:bg-gray-800"
                             title="打开短链"

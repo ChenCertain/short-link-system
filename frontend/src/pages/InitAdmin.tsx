@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Rocket, ShieldCheck } from 'lucide-react'
 import { authApi } from '@/lib/api'
@@ -105,7 +105,8 @@ export default function InitAdmin() {
         turnstile_token: turnstileToken,
         verify_code: code,
       })
-      login(result.token, result.user)
+      // 与登录页一致：await 拉取 /api/auth/me，保证进入控制台时权限态已就绪
+      await login(result.token, result.user)
       show('管理员账户创建成功', 'success')
       navigate('/dashboard', { replace: true })
     } catch (err) {
@@ -221,7 +222,7 @@ export default function InitAdmin() {
           )}
         </Card>
 
-        <p className="mt-6 text-center text-[11px] leading-5 text-gray-400 dark:text-gray-500">
+        <p className="mt-6 text-center text-[11px] leading-5 text-gray-400 dark:text-gray-400">
           <span className="block">作者：{AUTHOR_NAME}</span>
           {copyrightText()}
           <span className="mt-1 block">

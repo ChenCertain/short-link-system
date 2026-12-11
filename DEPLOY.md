@@ -63,6 +63,9 @@ Cloudflare 控制台 → 左侧 **Storage & Databases** → **D1 SQL Database** 
 
 不用点部署，先去第 4 步填变量。
 
+> 本地手动部署可以直接用仓库里的 `npm run deploy:ci`（等价于 `npm run build:config` + 上面那条部署命令）；
+> Cloudflare 上的构建保持表内命令即可，构建命令已经跑过 `build:config`。
+
 ---
 
 ## 第 4 步：填构建变量（每个实例各填一份）
@@ -74,13 +77,13 @@ Cloudflare 控制台 → 左侧 **Storage & Databases** → **D1 SQL Database** 
 | `D1_DATABASE_ID` | ✅ | 第 1 步复制的 Database ID |
 | `KV_NAMESPACE_ID` | ✅ | 第 2 步复制的 Namespace ID |
 | `WORKER_NAME` | 可选 | Worker 名字，默认 `short-link-system`；做第二个站点时改成别的，比如 `short-link-b` |
+| `D1_DATABASE_NAME` | 可选 | D1 数据库名，默认 `short-link-db`；只有第 1 步建库时改了名字才需要填 |
 
-**只需填这三个**（前两个必填）。仓库里的 `worker/wrangler.toml` 不用动，构建时会自动按你的变量生成一份临时配置，不会写回仓库，所以多个站点互不影响。
+**这里只填资源 ID**（前两个必填）。仓库里的 `worker/wrangler.toml` 不用动，构建时会自动按你的变量生成一份临时配置，不会写回仓库，所以多个站点互不影响。
 
-> ⚠️ **其余变量不要填在这里。**
-> `TURNSTILE_SITE_KEY`、`SMTP_*`、`PAGES_DOMAIN`、`WORKER_HOST` 等属于**运行时变量**，
-> 请在第 7 步配置到 **Worker → 设置 → 变量和密钥**。
-> 这里只负责把「资源 ID」写进部署配置，运行配置放在 Worker 上，改起来不用重新构建。
+> 其余变量（`TURNSTILE_*`、`SMTP_*`、`PAGES_DOMAIN`、`WORKER_HOST`、`RATE_LIMIT_*`、`CORS_ALLOWED_ORIGINS`）
+> 都是**运行时变量**，请在**第 7 步**配到 **Worker → 设置 → 变量和密钥**。它们的含义、默认值与取值规则
+> 见 [README 的「环境变量」一节](./README.md#环境变量)，本文不再重复维护同一张表。
 
 ---
 
@@ -101,7 +104,7 @@ Cloudflare 控制台 → 左侧 **Storage & Databases** → **D1 SQL Database** 
 ### 方式 A：纯控制台操作（最简单，推荐）
 
 Cloudflare 控制台 → **Storage & Databases** → **D1** → 点你的 `short-link-db` → **Console** 标签，
-把 `migrations/` 目录下的 SQL 文件按编号顺序 `0001` → `0011` 依次粘贴执行。
+把 `migrations/` 目录下的 SQL 文件按编号顺序 `0001` → `0012` 依次粘贴执行。
 
 ### 方式 B：命令行（一次跑完全部迁移）
 
@@ -131,6 +134,24 @@ npx wrangler d1 migrations apply short-link-db --remote --config wrangler.build.
 
 > 每个实例都要在自己的库上跑一次；同一个实例以后升级只要再跑一次同样命令（已执行过的迁移会自动跳过）。
 
+### ⚠️ 部署前必须先执行迁移 0012（否则身份安全能力会静默降级）
+
+`migrations/0012_token_version_and_code_binding.sql` 是身份安全的地基，**请在部署新代码之前
+（或与部署同一批）先在对应 D1 上执行完**。它添加了三列：
+
+| 列 | 作用 | 不执行的后果 |
+| --- | --- | --- |
+| `users.token_version`（`INTEGER NOT NULL DEFAULT 0`） | 改口令 / 管理员重置口令后让旧 JWT 立即失效 | **改了口令也踢不掉已泄漏的旧令牌**，旧令牌在 7 天有效期内继续可用（代码检测到缺列会自动跳过版本比对） |
+| `verification_codes.user_id` | 验证码绑定申请账号 | **换绑邮箱时不做账号绑定**，退化为「只要拿到该邮箱上的任意换绑验证码就能改绑」 |
+| `verification_codes.attempts` | 单个验证码错误次数，满 5 次作废 | **单个验证码可被反复试错**（仅剩 IP 维度限流兜底） |
+
+代码对这三处都做了「迁移未执行则降级」的兼容：**不会报错、不会白屏，但上述三项安全能力会静默失效**，
+日志里也不会有提示。所以如果站点是升级上来的，请务必确认 `0012` 已执行（方式 A 里粘贴到 `0012`，
+或方式 B 再跑一次 `d1 migrations apply`；已执行过的迁移会自动跳过，重复执行无副作用）。
+
+> 校验是否已生效：控制台 D1 Console 执行
+> `SELECT sql FROM sqlite_master WHERE name='users';` —— 输出里应包含 `token_version INTEGER NOT NULL DEFAULT 0`。
+
 ---
 
 ## 第 7 步：配置运行时变量与密钥
@@ -145,6 +166,7 @@ npx wrangler d1 migrations apply short-link-db --remote --config wrangler.build.
 | 名称 | 填什么 | 要不要必填 |
 |---|---|---|
 | `JWT_SECRET` | 随便一串 32 位以上的字母数字，越乱越好 | ✅ 必填 |
+| `INIT_TOKEN` | 一串随机字符串，用 `openssl rand -hex 32` 生成 | 可选，但**生产强烈建议配**：防止「部署完成 → 你首次初始化」之间被别人用自己邮箱抢注最高权限账户。**配置后初始化页需携带令牌，可用 curl 或页面扩展（给请求加 `X-Init-Token` 头）完成**，见第 8 步说明 |
 | `SMTP_PASS` | 邮箱的 SMTP 密码/授权码 | 发验证码用，必填 |
 | `TURNSTILE_SECRET_KEY` | Turnstile 的 Secret Key | 不用人机验证就留空 |
 
@@ -187,12 +209,20 @@ npx wrangler d1 migrations apply short-link-db --remote --config wrangler.build.
 >
 > | 名称 | 默认 | 说明 |
 > |---|---|---|
-> | `RATE_LIMIT_LOGIN_FAIL_MAX` | `10` | 同一 IP 窗口内允许的登录/设置密码/初始化验证失败次数 |
+> | `RATE_LIMIT_LOGIN_FAIL_MAX` | `10` | 同一 IP、同一入口在窗口内允许的**失败**次数（失败 = 口令错 / 账号不存在 / 账号停用 / 验证码错） |
 > | `RATE_LIMIT_LOGIN_FAIL_WINDOW` | `900` | 上述失败计数的窗口（秒） |
-> | `RATE_LIMIT_SEND_IP_MAX` | `20` | 同一 IP 窗口内允许发送验证码的次数 |
+> | `RATE_LIMIT_SEND_IP_MAX` | `20` | 同一 IP 窗口内允许发送验证码的次数（邮件量维度） |
 > | `RATE_LIMIT_SEND_IP_WINDOW` | `600` | 上述发送计数的窗口（秒） |
 >
-> 超限的请求返回 429，成功登录会清零失败计数。限流按 IP 计数，不会锁死账户本身。
+> 超限的请求返回 429。几个要点：
+>
+> - **失败次数按入口独立计数**：登录、发码、首次设置密码、首次初始化各自一个桶，
+>   互不影响——有人在自己的电脑上反复试登录，不会把同一个公司出口 IP 下其他人「发验证码」的额度用光。
+> - 成功登录只清空「登录」这一个入口的失败计数，不会顺带重置发码额度。
+> - **人机验证（Turnstile）失败、邮件发送失败（500）不计入失败次数**，只有真正校验失败才计数。
+> - 每个入口另有一条自动推导的「请求量」上限（= 失败上限 × 4，默认 40 次 / 窗口），
+>   只用于压住并发洪水，正常重试不会碰到。
+> - 限流按 IP 计数，不会锁死账户本身。
 
 ---
 
@@ -210,6 +240,8 @@ npx wrangler d1 migrations apply short-link-db --remote --config wrangler.build.
 > 必须先把第 7 步的 `SMTP_USER` / `SMTP_FROM` / `SMTP_PASS` 配好，线上才能收到验证码：邮箱未配置时接口不会把验证码返回给浏览器（只有 `localhost` 本地调试才会自动填充），因此会无法完成初始化。
 >
 > 没收到邮件：检查 `SMTP_USER` / `SMTP_FROM` / `SMTP_PASS` 是否填对（多数服务商要用**授权码**而非登录密码），以及 `SMTP_PORT` 是否为本服务商支持的端口（推荐 465）。
+
+> ⚠️ **如果你在第 7 步配了 `INIT_TOKEN`**：初始化页没有令牌输入框，配置后初始化页需携带令牌，直接点页面提交会被拒绝（`403 INIT_TOKEN_REQUIRED`）。此时请用 **curl** 带 `X-Init-Token` 请求头完成初始化，或用浏览器扩展（如 ModHeader）给 `/api/auth/*` 请求注入该头；两条命令的完整示例见 [README 的「初始化令牌」一节](./README.md#初始化令牌init_token)。
 
 ---
 
@@ -262,6 +294,11 @@ npx wrangler d1 migrations apply short-link-db --remote --config wrangler.build.
 
 **构建成功但打开页面 500 / 报 no such table**
 第 6 步迁移没跑，或者跑到了另一个数据库上。
+
+**升级后「改密码踢不掉旧登录」「换绑邮箱好像不校验账号」**
+迁移 `0012` 没跑。它不会让页面报错（代码做了兼容降级），但令牌吊销、换绑验证码绑定账号、
+验证码错误 5 次作废这三项能力会静默失效。补跑第 6 步的方式 A（粘到 `0012`）或方式 B（再执行一次
+`d1 migrations apply`）即可，已执行过的迁移会自动跳过。
 
 **部署成功但页面白屏、404**
 构建命令没写全，缺 `npm run build`，前端产物 `frontend/dist` 不存在。

@@ -5,7 +5,7 @@ import type { Env, JWTPayload } from '../types';
 import { jsonResponse, normalizeHost } from '../utils';
 import { authMiddleware, requireRole, logAudit } from '../middleware';
 import { getVisibleGroupIds, isGroupVisibleToUser } from '../permissions';
-import { invalidateLinkCache } from '../cache';
+import { invalidateLinkCache, setLinkTombstone, clearLinkTombstone } from '../cache';
 
 const domains = new Hono<{ Bindings: Env; Variables: { user: JWTPayload } }>();
 
@@ -221,8 +221,19 @@ domains.put('/:id', requireRole('super_admin'), async (c) => {
       .bind(domainId)
       .all<{ short_code: string }>();
     if (affected.results.length > 0) {
+      const codes = affected.results.map((row) => row.short_code);
+      c.executionCtx.waitUntil(invalidateLinkCache(c.env, ...codes));
+      // 下线墓碑：停用 / 改成「仅管理」后，边缘缓存里那些"域名仍可用"的旧行
+      // 最多还会活 60s，逐条写墓碑让下一次请求就给出提示页；重新启用时清掉墓碑。
+      const blocksLinks = nextStatus !== 'active' || nextType === 'admin';
       c.executionCtx.waitUntil(
-        invalidateLinkCache(c.env, ...affected.results.map((row) => row.short_code)),
+        Promise.all(
+          codes.map((code) =>
+            blocksLinks
+              ? setLinkTombstone(c.env, code, domainId, 'domain_disabled')
+              : clearLinkTombstone(c.env, code, domainId)
+          )
+        )
       );
     }
   }
@@ -425,22 +436,74 @@ domains.delete('/:id', requireRole('super_admin'), async (c) => {
   const existing = await c.env.DB.prepare('SELECT id FROM domains WHERE id = ?').bind(domainId).first();
   if (!existing) return jsonResponse({ error: '域名不存在' }, 404);
 
-  // 删除前取出受影响的短码，用于清理跳转缓存
+  // 删除前取出受影响的短链（用于清缓存、冲突检测与停用）
   const affected = await c.env.DB.prepare('SELECT short_code FROM short_links WHERE domain_id = ?')
     .bind(domainId)
     .all<{ short_code: string }>();
+  const codes = affected.results.map((row) => row.short_code);
 
-  await c.env.DB.prepare('DELETE FROM domains WHERE id = ?').bind(domainId).run();
+  // 冲突预检：删域名会触发 FOREIGN KEY ... ON DELETE SET NULL，把下辖短链整体降级为
+  // 「无域名短链」；而这类短链在任意未登记 Host 上都能解析（等于没下线），
+  // 并且若「无域名桶」里已经存在同名短码，SET NULL 会直接撞
+  // idx_short_links_domain_code，抛 UNIQUE 约束错误变成 500。
+  // 这里先查清楚：真有冲突就 409 说明是哪些短码，交给管理员先处理。
+  const conflicts: string[] = [];
+  for (let i = 0; i < codes.length; i += 50) {
+    const slice = codes.slice(i, i + 50);
+    const rows = await c.env.DB.prepare(
+      `SELECT short_code FROM short_links
+       WHERE domain_id IS NULL AND short_code IN (${slice.map(() => '?').join(',')})`
+    )
+      .bind(...slice)
+      .all<{ short_code: string }>();
+    for (const row of rows.results) conflicts.push(row.short_code);
+  }
+  if (conflicts.length > 0) {
+    const preview = conflicts.slice(0, 10).join('、');
+    return jsonResponse({
+      error: `该域名下有 ${conflicts.length} 个短码与「无域名」短链同名（${preview}${conflicts.length > 10 ? ' 等' : ''}），`
+        + '直接删除会导致唯一索引冲突。请先删除或改名这些无域名短链后再重试。',
+      code: 'DOMAIN_LINK_CONFLICT',
+      conflicts: conflicts.slice(0, 50),
+    }, 409);
+  }
 
-  if (affected.results.length > 0) {
+  // 原子操作：先停用并解绑该域名下的短链，再删除域名。
+  // 停用（status='disabled'）保证它们不会在任何 Host 上继续跳转；
+  // 解绑（domain_id = NULL）让 FK 的 SET NULL 变成空操作，不会再产生唯一索引冲突。
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        "UPDATE short_links SET status = 'disabled', domain_id = NULL, updated_at = ? WHERE domain_id = ?"
+      ).bind(now, domainId),
+      c.env.DB.prepare('DELETE FROM domains WHERE id = ?').bind(domainId),
+    ]);
+  } catch (err) {
+    console.error('[domains] 删除域名失败：', err);
+    return jsonResponse({ error: '删除域名失败（短链解绑或域名删除未完成），请稍后重试' }, 409);
+  }
+
+  if (codes.length > 0) {
+    c.executionCtx.waitUntil(invalidateLinkCache(c.env, ...codes));
+    // 下线墓碑：这些短链已被停用并解绑，但边缘缓存里的旧行（domain_id 仍指向刚被删的域名）
+    // 还会被读到。按 (短码, 域名 id) 逐条写墓碑，下一次请求就给出「已停用」提示页。
     c.executionCtx.waitUntil(
-      invalidateLinkCache(c.env, ...affected.results.map((row) => row.short_code))
+      Promise.all(codes.map((code) => setLinkTombstone(c.env, code, domainId, 'disabled')))
     );
   }
 
-  await logAudit(c.env.DB, c.get('user').user_id, 'delete_domain', c.req.raw, 'domain', domainId);
+  await logAudit(
+    c.env.DB,
+    c.get('user').user_id,
+    'delete_domain',
+    c.req.raw,
+    'domain',
+    domainId,
+    JSON.stringify({ disabled_links: codes.length })
+  );
 
-  return jsonResponse({ success: true });
+  return jsonResponse({ success: true, disabled_links: codes.length });
 });
 
 export default domains;

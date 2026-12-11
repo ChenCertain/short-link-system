@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { ArrowLeft, KeyRound, Mail, ShieldCheck } from 'lucide-react'
 import { ApiError, authApi } from '@/lib/api'
@@ -167,7 +167,8 @@ export default function Login() {
         password,
         verify_code: code,
       })
-      login(result.token, result.user)
+      // 必须等 /api/auth/me 回填 permissions，否则组管理员的审核/用户/审计菜单要等 F5 才出现
+      await login(result.token, result.user)
       show('密码设置成功，已为你登录', 'success')
       navigate(from, { replace: true })
     } catch (err) {
@@ -189,7 +190,8 @@ export default function Login() {
     setLoading(true)
     try {
       const result = await authApi.verifyLogin({ email: email.trim(), password, verify_code: code })
-      login(result.token, result.user)
+      // 同上：先 await 拉取当前用户（含 permissions / managed_group_ids），再跳转
+      await login(result.token, result.user)
       show('登录成功', 'success')
       navigate(from, { replace: true })
     } catch (err) {
@@ -448,7 +450,7 @@ export default function Login() {
           )}
         </Card>
 
-        <p className="mt-6 text-center text-[11px] leading-5 text-gray-400 dark:text-gray-500">
+        <p className="mt-6 text-center text-[11px] leading-5 text-gray-400 dark:text-gray-400">
           <span className="block">作者：{AUTHOR_NAME}</span>
           {copyrightText()}
           <span className="mt-1 block">

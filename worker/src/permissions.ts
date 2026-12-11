@@ -106,14 +106,19 @@ export async function getManagedScopeIds(db: D1Database, userId: number): Promis
 export async function getManageableDomainIds(db: D1Database, userId: number): Promise<number[]> {
   const groupIds = await getManagedScopeIds(db, userId);
   if (groupIds.length === 0) return [];
-  const rows = await db
-    .prepare(
-      `SELECT DISTINCT domain_id FROM group_domain_relations
-       WHERE group_id IN (${groupIds.map(() => '?').join(',')})`,
-    )
-    .bind(...groupIds)
-    .all<{ domain_id: number }>();
-  return rows.results.map((r) => r.domain_id);
+  const domainIds = new Set<number>();
+  // 分块绑定：组数量大时单条语句的绑定参数会超过 D1 上限（导致整个接口 500）
+  for (const chunk of chunkArray(groupIds)) {
+    const rows = await db
+      .prepare(
+        `SELECT DISTINCT domain_id FROM group_domain_relations
+         WHERE group_id IN (${chunk.map(() => '?').join(',')})`,
+      )
+      .bind(...chunk)
+      .all<{ domain_id: number }>();
+    for (const row of rows.results) domainIds.add(row.domain_id);
+  }
+  return [...domainIds];
 }
 
 /** 读取项目组的父组 id */
@@ -306,59 +311,129 @@ export function buildPermissionMap(
   return map;
 }
 
+/** 祖链最大深度（超过该层级的祖先关系不再参与继承） */
+const MAX_CHAIN_DEPTH = 20;
+
+/** 数组分块，避免单条 SQL 的绑定参数超过 D1 上限 */
+export function chunkArray<T>(items: T[], size = 80): T[][] {
+  if (size <= 0) return [items];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size));
+  return chunks;
+}
+
+type GroupRelation = {
+  user_id: number;
+  group_id: number;
+  role: 'admin' | 'member';
+  permissions: string | null;
+};
+
+/** 一次读出全部组的父子关系，供链式计算复用 */
+async function loadParentMap(db: D1Database): Promise<Map<number, number | null>> {
+  const rows = await db
+    .prepare('SELECT id, parent_id FROM project_groups')
+    .all<{ id: number; parent_id: number | null }>();
+  const parentOf = new Map<number, number | null>();
+  for (const row of rows.results) parentOf.set(row.id, row.parent_id);
+  return parentOf;
+}
+
+/** 由组 id 向父组展开祖链（含自身，最多 MAX_CHAIN_DEPTH 层） */
+function buildGroupChain(parentOf: Map<number, number | null>, groupId: number): number[] {
+  const chain: number[] = [];
+  let current: number | null = groupId;
+  for (let i = 0; i < MAX_CHAIN_DEPTH && current; i++) {
+    chain.push(current);
+    current = parentOf.get(current) ?? null;
+  }
+  return chain;
+}
+
 /**
- * 用户在指定项目组内的有效权限。
- * 组管理员（含父组管理员）的权限沿祖链生效：子组内没有直接关系时，向上找最近的关联记录。
+ * 读取指定组集合内的成员关联（迁移 0007 未执行、缺 permissions 列时降级为无覆盖项）。
+ * 传入 userId 时只取该用户的关联，避免把大组的全部关系搬进内存。
+ */
+async function loadGroupRelations(
+  db: D1Database,
+  groupIds: number[],
+  userId?: number,
+): Promise<GroupRelation[]> {
+  if (groupIds.length === 0) return [];
+  const result: GroupRelation[] = [];
+  for (const chunk of chunkArray(groupIds)) {
+    const placeholders = chunk.map(() => '?').join(',');
+    const userFilter = userId === undefined ? '' : ' AND user_id = ?';
+    const params: number[] = userId === undefined ? [...chunk] : [...chunk, userId];
+    try {
+      const rows = await db
+        .prepare(
+          `SELECT user_id, group_id, role, permissions FROM user_group_relations
+           WHERE group_id IN (${placeholders})${userFilter}`,
+        )
+        .bind(...params)
+        .all<GroupRelation>();
+      result.push(...rows.results);
+    } catch {
+      const rows = await db
+        .prepare(
+          `SELECT user_id, group_id, role FROM user_group_relations
+           WHERE group_id IN (${placeholders})${userFilter}`,
+        )
+        .bind(...params)
+        .all<{ user_id: number; group_id: number; role: 'admin' | 'member' }>();
+      result.push(...rows.results.map((row) => ({ ...row, permissions: null })));
+    }
+  }
+  return result;
+}
+
+/**
+ * 合并一条祖链上的权限覆盖项。
+ *
+ * 关键规则：显式 false 具有否决权。
+ * 任何一层被关闭的权限，都不能被更近的显式 true 或「管理员默认全开」重新打开——
+ * 否则超级管理员在父组关系上收紧某项权限（如 link.review），该管理员只要在子组里
+ * 存在一条空的成员关系（甚至自己把自己加进去），就能在子组内把权限重新拿到手。
+ */
+function mergeChainOverrides(chain: GroupRelation[]): Record<string, boolean> {
+  const merged: Record<string, boolean> = {};
+  for (const relation of chain) {
+    const parsed = parsePermissionJson(relation.permissions);
+    for (const key of GROUP_PERMISSION_KEYS) {
+      if (parsed[key] === false) merged[key] = false;
+      else if (parsed[key] === true && merged[key] !== false) merged[key] = true;
+    }
+  }
+  return merged;
+}
+
+/** 由「链上是否存在管理员关系」与合并后的覆盖项算出权限表 */
+function resolvePermissionMap(chain: GroupRelation[]): Record<string, boolean> {
+  const isAdmin = chain.some((relation) => relation.role === 'admin');
+  const defaults = isAdmin ? ADMIN_DEFAULT_PERMISSIONS : MEMBER_DEFAULT_PERMISSIONS;
+  return buildPermissionMap(GROUP_PERMISSION_KEYS, defaults, mergeChainOverrides(chain));
+}
+
+/**
+ * 用户在指定项目组内的有效权限（含父组链继承）。
+ * 单组 / 多组 / 批量成员三种查询都走同一套 resolvePermissionMap，
+ * 保证前端展示、成员管理页与管理端校验看到的是同一份结果。
  */
 export async function getGroupPermissions(
   db: D1Database,
   userId: number,
   groupId: number | null,
 ): Promise<Record<string, boolean>> {
-  if (!groupId) {
-    return buildPermissionMap(GROUP_PERMISSION_KEYS, [], {});
-  }
-
-  // 沿父组链向上扫描：最近的一条关联记录提供权限覆盖项，
-  // 只要链上任意一层是管理员，就按管理员默认权限（与 isGroupAdminOf 保持一致，
-  // 避免父组管理员同时是子组普通成员时丢失管理权限）。
-  let nearest: { role: 'admin' | 'member'; permissions: string | null } | null = null;
-  let isAdmin = false;
-  let current: number | null = groupId;
-  for (let i = 0; i < 20 && current; i++) {
-    let row: { role: 'admin' | 'member'; permissions: string | null } | null = null;
-    try {
-      row = await db
-        .prepare('SELECT role, permissions FROM user_group_relations WHERE user_id = ? AND group_id = ?')
-        .bind(userId, current)
-        .first<{ role: 'admin' | 'member'; permissions: string | null }>();
-    } catch {
-      // 迁移未执行（缺少 permissions 列）时降级为仅按身份使用默认权限
-      const basic = await db
-        .prepare('SELECT role FROM user_group_relations WHERE user_id = ? AND group_id = ?')
-        .bind(userId, current)
-        .first<{ role: 'admin' | 'member' }>();
-      row = basic ? { role: basic.role, permissions: null } : null;
-    }
-    if (row) {
-      if (!nearest) nearest = row;
-      if (row.role === 'admin') isAdmin = true;
-    }
-    current = await getParentId(db, current);
-  }
-
-  if (nearest) {
-    const defaults = isAdmin ? ADMIN_DEFAULT_PERMISSIONS : MEMBER_DEFAULT_PERMISSIONS;
-    return buildPermissionMap(GROUP_PERMISSION_KEYS, defaults, parsePermissionJson(nearest.permissions));
-  }
-
-  return buildPermissionMap(GROUP_PERMISSION_KEYS, [], {});
+  if (!groupId) return buildPermissionMap(GROUP_PERMISSION_KEYS, [], {});
+  const byGroup = await getGroupPermissionsForGroups(db, userId, [groupId]);
+  return byGroup[groupId] ?? buildPermissionMap(GROUP_PERMISSION_KEYS, [], {});
 }
 
 /**
- * 批量计算多个用户在指定项目组内的有效权限与生效身份。
- * 组详情页需要为每个成员展示权限，逐成员调用 getGroupPermissions 会产生
- * 「成员数 × 祖链层数」次串行查询，这里统一为两次查询。
+ * 批量计算多个用户在指定项目组内的有效权限与生效身份（语义与 getGroupPermissions 完全一致）。
+ * 组详情页需要为每个成员展示权限，逐成员调用会退化为「成员数 × 祖链层数」次串行查询，
+ * 这里统一为「祖链并集 + 2 次查询」。
  */
 export async function getGroupPermissionsForMembers(
   db: D1Database,
@@ -366,76 +441,82 @@ export async function getGroupPermissionsForMembers(
   groupId: number | null,
 ): Promise<Record<number, { permissions: Record<string, boolean>; role: 'admin' | 'member' | null }>> {
   const result: Record<number, { permissions: Record<string, boolean>; role: 'admin' | 'member' | null }> = {};
-  if (!groupId || userIds.length === 0) {
-    for (const userId of userIds) {
+  const uniqueIds = [...new Set(userIds)];
+  if (!groupId || uniqueIds.length === 0) {
+    for (const userId of uniqueIds) {
       result[userId] = { permissions: buildPermissionMap(GROUP_PERMISSION_KEYS, [], {}), role: null };
     }
     return result;
   }
 
-  // 祖链（含自身，最多 20 层）
-  const groups = await db
-    .prepare('SELECT id, parent_id FROM project_groups')
-    .all<{ id: number; parent_id: number | null }>();
-  const parentOf = new Map<number, number | null>();
-  for (const group of groups.results) parentOf.set(group.id, group.parent_id);
-
-  const chain: number[] = [];
-  let current: number | null = groupId;
-  for (let i = 0; i < 20 && current; i++) {
-    chain.push(current);
-    current = parentOf.get(current) ?? null;
+  const parentOf = await loadParentMap(db);
+  const chainIds = buildGroupChain(parentOf, groupId);
+  const relations = await loadGroupRelations(db, chainIds);
+  const byUser = new Map<number, GroupRelation[]>();
+  for (const relation of relations) {
+    const list = byUser.get(relation.user_id);
+    if (list) list.push(relation);
+    else byUser.set(relation.user_id, [relation]);
   }
 
-  type RelationRow = { user_id: number; group_id: number; role: 'admin' | 'member'; permissions: string | null };
-  let relations: RelationRow[] = [];
-  const placeholders = chain.map(() => '?').join(',');
-  try {
-    const rows = await db
-      .prepare(
-        `SELECT user_id, group_id, role, permissions FROM user_group_relations WHERE group_id IN (${placeholders})`,
-      )
-      .bind(...chain)
-      .all<RelationRow>();
-    relations = rows.results;
-  } catch {
-    // 迁移未执行（缺少 permissions 列）时降级为仅按身份使用默认权限
-    const rows = await db
-      .prepare(`SELECT user_id, group_id, role FROM user_group_relations WHERE group_id IN (${placeholders})`)
-      .bind(...chain)
-      .all<{ user_id: number; group_id: number; role: 'admin' | 'member' }>();
-    relations = rows.results.map((row) => ({ ...row, permissions: null }));
-  }
-
-  const relationOf = new Map<string, RelationRow>();
-  for (const relation of relations) relationOf.set(`${relation.user_id}:${relation.group_id}`, relation);
-
-  const depthOf = new Map<number, number>();
-  chain.forEach((id, index) => depthOf.set(id, index));
-
-  for (const userId of userIds) {
-    let nearest: RelationRow | null = null;
-    let isAdmin = false;
-    let found = false;
-    for (const id of chain) {
-      const relation = relationOf.get(`${userId}:${id}`);
-      if (!relation) continue;
-      found = true;
-      if (!nearest || (depthOf.get(id) ?? 0) < (depthOf.get(nearest.group_id) ?? 0)) nearest = relation;
-      if (relation.role === 'admin') isAdmin = true;
-    }
-
-    if (!found || !nearest) {
+  for (const userId of uniqueIds) {
+    const userChain = byUser.get(userId) ?? [];
+    if (userChain.length === 0) {
       result[userId] = { permissions: buildPermissionMap(GROUP_PERMISSION_KEYS, [], {}), role: null };
       continue;
     }
-    const defaults = isAdmin ? ADMIN_DEFAULT_PERMISSIONS : MEMBER_DEFAULT_PERMISSIONS;
     result[userId] = {
-      permissions: buildPermissionMap(GROUP_PERMISSION_KEYS, defaults, parsePermissionJson(nearest.permissions)),
-      role: isAdmin ? 'admin' : 'member',
+      permissions: resolvePermissionMap(userChain),
+      role: userChain.some((relation) => relation.role === 'admin') ? 'admin' : 'member',
     };
   }
+  return result;
+}
 
+/**
+ * 批量计算「一批组内每个成员在该组的生效身份」（沿父组链继承）。
+ * 成员管理页按组渲染时用它替换「每组两次查询」的循环，固定为 2 次查询。
+ * 返回键为 `${groupId}:${userId}`，没有关系记录的成员不出现在结果里。
+ */
+export async function getEffectiveGroupRoles(
+  db: D1Database,
+  groupIds: number[],
+): Promise<Map<string, 'admin' | 'member'>> {
+  const result = new Map<string, 'admin' | 'member'>();
+  const uniqueIds = [...new Set(groupIds)];
+  if (uniqueIds.length === 0) return result;
+
+  const parentOf = await loadParentMap(db);
+  const chainIds = new Set<number>();
+  for (const groupId of uniqueIds) {
+    for (const id of buildGroupChain(parentOf, groupId)) chainIds.add(id);
+  }
+  const relations = await loadGroupRelations(db, [...chainIds]);
+
+  const roleByUser = new Map<number, Map<number, 'admin' | 'member'>>();
+  for (const relation of relations) {
+    let map = roleByUser.get(relation.user_id);
+    if (!map) {
+      map = new Map<number, 'admin' | 'member'>();
+      roleByUser.set(relation.user_id, map);
+    }
+    map.set(relation.group_id, relation.role);
+  }
+
+  for (const groupId of uniqueIds) {
+    for (const [userId, map] of roleByUser) {
+      let found = false;
+      let isAdmin = false;
+      for (const id of buildGroupChain(parentOf, groupId)) {
+        const role = map.get(id);
+        if (!role) continue;
+        found = true;
+        if (role === 'admin') isAdmin = true;
+      }
+      if (!found) continue;
+      result.set(`${groupId}:${userId}`, isAdmin ? 'admin' : 'member');
+    }
+  }
   return result;
 }
 
@@ -452,7 +533,7 @@ export async function hasGroupPermission(
 
 /**
  * 批量计算一个用户在多个项目组内的有效权限（语义与 getGroupPermissions 完全一致）。
- * 只发起两次查询（全部组 + 该用户的全部关联），避免「组数 × 祖链层数」次串行查询。
+ * 只发起「全部组 + 该用户的关系（按祖链并集，分块）」查询，避免「组数 × 祖链层数」次串行查询。
  * 未加入的组返回全 false 的权限表。
  */
 export async function getGroupPermissionsForGroups(
@@ -464,49 +545,24 @@ export async function getGroupPermissionsForGroups(
   const uniqueIds = [...new Set(groupIds)];
   if (uniqueIds.length === 0) return result;
 
-  const groups = await db
-    .prepare('SELECT id, parent_id FROM project_groups')
-    .all<{ id: number; parent_id: number | null }>();
-  const parentOf = new Map<number, number | null>();
-  for (const group of groups.results) parentOf.set(group.id, group.parent_id);
-
-  type RelationRow = { group_id: number; role: 'admin' | 'member'; permissions: string | null };
-  let relations: RelationRow[] = [];
-  try {
-    const rows = await db
-      .prepare('SELECT group_id, role, permissions FROM user_group_relations WHERE user_id = ?')
-      .bind(userId)
-      .all<RelationRow>();
-    relations = rows.results;
-  } catch {
-    // 迁移未执行（缺少 permissions 列）时降级为仅按身份使用默认权限
-    const rows = await db
-      .prepare('SELECT group_id, role FROM user_group_relations WHERE user_id = ?')
-      .bind(userId)
-      .all<{ group_id: number; role: 'admin' | 'member' }>();
-    relations = rows.results.map((row) => ({ ...row, permissions: null }));
+  const parentOf = await loadParentMap(db);
+  const chainIds = new Set<number>();
+  for (const groupId of uniqueIds) {
+    for (const id of buildGroupChain(parentOf, groupId)) chainIds.add(id);
   }
-  const relationOf = new Map<number, RelationRow>();
+  const relations = await loadGroupRelations(db, [...chainIds], userId);
+  const relationOf = new Map<number, GroupRelation>();
   for (const relation of relations) relationOf.set(relation.group_id, relation);
 
   for (const groupId of uniqueIds) {
-    let nearest: RelationRow | null = null;
-    let isAdmin = false;
-    let current: number | null = groupId;
-    for (let i = 0; i < 20 && current; i++) {
-      const relation = relationOf.get(current) ?? null;
-      if (relation) {
-        if (!nearest) nearest = relation;
-        if (relation.role === 'admin') isAdmin = true;
-      }
-      current = parentOf.get(current) ?? null;
+    const chain: GroupRelation[] = [];
+    for (const id of buildGroupChain(parentOf, groupId)) {
+      const relation = relationOf.get(id);
+      if (relation) chain.push(relation);
     }
-    if (!nearest) {
-      result[groupId] = buildPermissionMap(GROUP_PERMISSION_KEYS, [], {});
-      continue;
-    }
-    const defaults = isAdmin ? ADMIN_DEFAULT_PERMISSIONS : MEMBER_DEFAULT_PERMISSIONS;
-    result[groupId] = buildPermissionMap(GROUP_PERMISSION_KEYS, defaults, parsePermissionJson(nearest.permissions));
+    result[groupId] = chain.length === 0
+      ? buildPermissionMap(GROUP_PERMISSION_KEYS, [], {})
+      : resolvePermissionMap(chain);
   }
   return result;
 }

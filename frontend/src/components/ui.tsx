@@ -1,4 +1,4 @@
-import { forwardRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react'
+import { forwardRef, useEffect, useId, useRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react'
 import { cn } from '@/lib/utils'
 
 // ============ Button ============
@@ -199,6 +199,10 @@ export function LoadingBlock({ label = '加载中...' }: { label?: string }) {
 }
 
 // ============ Modal ============
+/** 可聚焦元素选择器（焦点陷阱用） */
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
 export function Modal({
   open,
   onClose,
@@ -206,6 +210,7 @@ export function Modal({
   children,
   footer,
   wide,
+  closeDisabled,
 }: {
   open: boolean
   onClose: () => void
@@ -213,24 +218,90 @@ export function Modal({
   children: ReactNode
   footer?: ReactNode
   wide?: boolean
+  /** 提交进行中：禁用遮罩 / 关闭按钮 / Esc，避免「以为取消了但请求已经发出」 */
+  closeDisabled?: boolean
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const titleId = useId()
+  // 用 ref 持有最新回调：避免父组件每次重渲染（表单输入）生成新的 onClose 身份，
+  // 导致下面的副作用被反复清理/重建、把焦点抢回弹窗第一个元素。
+  const onCloseRef = useRef(onClose)
+  const closeDisabledRef = useRef(closeDisabled)
+  useEffect(() => {
+    onCloseRef.current = onClose
+    closeDisabledRef.current = closeDisabled
+  }, [onClose, closeDisabled])
+
+  // 键盘可达性：Esc 关闭、打开时把焦点移入弹窗、Tab 焦点限制在弹窗内、关闭后焦点归还触发元素
+  useEffect(() => {
+    if (!open) return
+    const previouslyFocused = document.activeElement as HTMLElement | null
+
+    const focusables = () =>
+      Array.from(dialogRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) || []).filter(
+        (el) => el.offsetParent !== null || el === document.activeElement,
+      )
+
+    const first = focusables()[0]
+    ;(first || dialogRef.current)?.focus()
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        if (!closeDisabledRef.current) onCloseRef.current()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const items = focusables()
+      if (items.length === 0) return
+      const firstItem = items[0]
+      const lastItem = items[items.length - 1]
+      if (event.shiftKey && document.activeElement === firstItem) {
+        event.preventDefault()
+        lastItem.focus()
+      } else if (!event.shiftKey && document.activeElement === lastItem) {
+        event.preventDefault()
+        firstItem.focus()
+      }
+    }
+
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown)
+      previouslyFocused?.focus?.()
+    }
+  }, [open])
+
   if (!open) return null
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4">
-      <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={onClose} />
       <div
+        className="absolute inset-0 bg-black/50 backdrop-blur-sm"
+        onClick={() => {
+          if (!closeDisabled) onClose()
+        }}
+      />
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
         className={cn(
           // 用 dvh 而非 vh：移动端浏览器地址栏收起/展开时 100vh 会大于可视区，导致弹窗被裁切
           // 内部拆成「固定头部 + 可滚动内容 + 固定底部」三段，避免长表单把底部按钮挤出屏幕
-          'relative z-10 flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-2xl bg-white shadow-xl sm:rounded-xl dark:bg-gray-900',
+          'relative z-10 flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-2xl bg-white shadow-xl focus:outline-none sm:rounded-xl dark:bg-gray-900',
           wide ? 'max-w-3xl' : 'max-w-lg',
         )}
       >
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-gray-100 px-5 py-4 dark:border-gray-800">
-          <h3 className="min-w-0 text-base font-semibold text-gray-900 dark:text-gray-100">{title}</h3>
+          <h3 id={titleId} className="min-w-0 text-base font-semibold text-gray-900 dark:text-gray-100">
+            {title}
+          </h3>
           <button
             onClick={onClose}
-            className="shrink-0 rounded-md p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-gray-800"
+            disabled={closeDisabled}
+            className="shrink-0 rounded-md p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-gray-800"
             aria-label="关闭"
           >
             <svg className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">

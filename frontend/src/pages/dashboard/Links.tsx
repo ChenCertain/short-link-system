@@ -39,7 +39,8 @@ import {
 import { buildGroupPaths, flattenGroupTree } from '@/lib/groups'
 import { useToast } from '@/components/Toast'
 import { useAuth } from '@/contexts/AuthContext'
-import { copyText, formatDateTime, localInputToTimestamp } from '@/lib/utils'
+import { buildShortUrl, copyText, formatDateTime, localInputToTimestamp } from '@/lib/utils'
+import { useDebouncedValue } from '@/lib/useDebouncedValue'
 
 interface LinkForm {
   target_url: string
@@ -64,8 +65,8 @@ const emptyForm: LinkForm = {
 }
 
 function absoluteUrl(link: ShortLink) {
-  const path = link.domain_name ? `https://${link.domain_name}/${link.short_code}` : `/${link.short_code}`
-  return path.startsWith('/') ? `${window.location.origin}${path}` : path
+  // 统一走 buildShortUrl：按当前页面协议生成，避免 http 部署下复制出 https 地址
+  return buildShortUrl(link.domain_name, link.short_code)
 }
 
 export default function Links() {
@@ -110,15 +111,21 @@ export default function Links() {
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState('')
   const [importing, setImporting] = useState(false)
+  // 逐条失败明细：只报「成功/失败条数」用户无法定位问题行
+  const [importFailures, setImportFailures] = useState<{ target_url: string; error?: string }[]>([])
 
   const [qrLink, setQrLink] = useState<ShortLink | null>(null)
 
   // 删除确认
   const [deleting, setDeleting] = useState<ShortLink | null>(null)
   const [deleteLoading, setDeleteLoading] = useState(false)
+  // 启停短链请求中：避免连点重复提交
+  const [togglingId, setTogglingId] = useState<number | null>(null)
 
   const pageSize = 20
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  // 搜索防抖：逐字上屏时不要每个字符都打一次接口
+  const debouncedSearch = useDebouncedValue(search, 300)
 
   const groupOptions = useMemo(() => flattenGroupTree(groups), [groups])
 
@@ -144,12 +151,17 @@ export default function Links() {
       const data = await linksApi.list({
         page,
         pageSize,
-        search,
+        search: debouncedSearch,
         status,
         groupId: filterGroup ? Number(filterGroup) : undefined,
         domainId: filterDomain ? Number(filterDomain) : undefined,
         creatorId: filterCreator ? Number(filterCreator) : undefined,
       })
+      // 末页被删空时自动回退一页，否则会停在「暂无短链」且分页条消失
+      if (data.links.length === 0 && page > 1 && data.total > 0) {
+        setPage((prev) => Math.max(1, prev - 1))
+        return
+      }
       setLinks(data.links)
       setTotal(data.total)
     } catch (err) {
@@ -157,7 +169,7 @@ export default function Links() {
     } finally {
       setLoading(false)
     }
-  }, [page, search, status, filterGroup, filterDomain, filterCreator])
+  }, [page, debouncedSearch, status, filterGroup, filterDomain, filterCreator])
 
   const loadFilterOptions = useCallback(async () => {
     try {
@@ -277,12 +289,16 @@ export default function Links() {
   const openEdit = (link: ShortLink) => setEditing(link)
 
   const handleToggleStatus = async (link: ShortLink) => {
+    if (togglingId !== null) return
+    setTogglingId(link.id)
     try {
       await linksApi.update(link.id, { status: link.status === 'active' ? 'disabled' : 'active' })
       show(link.status === 'active' ? '已停用' : '已启用', 'success')
       void loadLinks()
     } catch (err) {
       show((err as Error).message, 'error')
+    } finally {
+      setTogglingId(null)
     }
   }
 
@@ -301,26 +317,47 @@ export default function Links() {
     }
   }
 
+  // 每行格式：目标链接[,名称[,自定义别名]]
+  // 只按「首个逗号」切分 URL，避免 https://x/p?ids=1,2,3 这类地址被截断
+  const parseImportLine = (line: string) => {
+    const firstComma = line.indexOf(',')
+    if (firstComma === -1) return { target_url: line.trim(), name: undefined, custom_alias: undefined }
+    const target = line.slice(0, firstComma).trim()
+    const rest = line.slice(firstComma + 1)
+    const secondComma = rest.indexOf(',')
+    const name = (secondComma === -1 ? rest : rest.slice(0, secondComma)).trim()
+    const alias = (secondComma === -1 ? '' : rest.slice(secondComma + 1)).trim()
+    return { target_url: target, name: name || undefined, custom_alias: alias || undefined }
+  }
+
   const handleImport = async () => {
     const lines = importText
       .split('\n')
       .map((l) => l.trim())
       .filter(Boolean)
     if (lines.length === 0) return
+    if (lines.length > 500) {
+      show('单次最多导入 500 条，请分批导入', 'error')
+      return
+    }
 
-    const payload = lines.map((line) => {
-      const [url, name, alias] = line.split(',').map((s) => s.trim())
-      return { target_url: url, name: name || undefined, custom_alias: alias || undefined }
-    })
+    const payload = lines.map(parseImportLine)
 
     setImporting(true)
+    setImportFailures([])
     try {
       const result = await linksApi.batchImport(payload)
-      const ok = result.results.filter((r) => r.success).length
-      show(`导入完成：成功 ${ok} 条，失败 ${result.results.length - ok} 条`, ok > 0 ? 'success' : 'error')
+      const failed = result.results.filter((r) => !r.success)
+      const ok = result.results.length - failed.length
+      show(`导入完成：成功 ${ok} 条，失败 ${failed.length} 条`, ok > 0 ? 'success' : 'error')
+      void loadLinks()
+      if (failed.length > 0) {
+        // 保留弹窗并列出逐条原因，用户可据此修正后重试
+        setImportFailures(failed.slice(0, 50).map((r) => ({ target_url: r.target_url, error: r.error })))
+        return
+      }
       setImportOpen(false)
       setImportText('')
-      void loadLinks()
     } catch (err) {
       show((err as Error).message, 'error')
     } finally {
@@ -342,7 +379,14 @@ export default function Links() {
         </div>
         <div className="flex gap-2">
           {isSuperAdmin && (
-            <Button variant="outline" size="sm" onClick={() => setImportOpen(true)}>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setImportFailures([])
+                setImportOpen(true)
+              }}
+            >
               <Upload className="h-4 w-4" />
               批量导入
             </Button>
@@ -492,7 +536,12 @@ export default function Links() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {links.map((link) => (
+                  {links.map((link) => {
+                    // 后端按 edit / delete 分别下发权限；旧接口只有 can_manage 时回退，
+                    // 避免「权限已关闭但按钮仍可见 → 点击 403」。
+                    const canEdit = link.can_edit ?? link.can_manage === true
+                    const canDelete = link.can_delete ?? link.can_manage === true
+                    return (
                     <tr key={link.id} className="hover:bg-gray-50 dark:hover:bg-gray-800/40">
                       <td className="max-w-[180px] px-4 py-3 md:max-w-none">
                         <div className="flex items-center gap-2">
@@ -508,7 +557,7 @@ export default function Links() {
                           {link.name || '（未命名）'}
                         </p>
                         {/* 移动端：在短链单元格下方补充目标、访问量与归属组 */}
-                        <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-500 sm:hidden" title={link.target_url}>
+                        <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-400 sm:hidden" title={link.target_url}>
                           {link.target_url}
                         </p>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5 sm:hidden">
@@ -574,11 +623,12 @@ export default function Links() {
                           >
                             <QrCode className="h-4 w-4" />
                           </button>
-                          {link.can_manage && (
+                          {canEdit && (
                             <>
                               <button
                                 onClick={() => handleToggleStatus(link)}
-                                className="rounded-md p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-gray-800"
+                                disabled={togglingId === link.id}
+                                className="rounded-md p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-40 dark:hover:bg-gray-800"
                                 title={link.status === 'active' ? '停用' : '启用'}
                               >
                                 {link.status === 'active' ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -590,19 +640,22 @@ export default function Links() {
                               >
                                 <Pencil className="h-4 w-4" />
                               </button>
-                              <button
-                                onClick={() => setDeleting(link)}
-                                className="rounded-md p-1.5 text-gray-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20"
-                                title="删除"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
                             </>
+                          )}
+                          {canDelete && (
+                            <button
+                              onClick={() => setDeleting(link)}
+                              className="rounded-md p-1.5 text-gray-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20"
+                              title="删除"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
                           )}
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    )
+                  })}
                 </tbody>
               </table>
             </div>
@@ -676,6 +729,8 @@ export default function Links() {
                 id="target"
                 className="flex-1"
                 placeholder="example.com/path"
+                aria-invalid={!!createError}
+                aria-describedby={createError ? 'create-error' : undefined}
                 value={splitProtocol(createForm.target_url).rest}
                 onChange={(e) =>
                   setCreateForm({ ...createForm, target_url: withProtocol(createProtocol, e.target.value) })
@@ -702,6 +757,8 @@ export default function Links() {
                 id="alias"
                 placeholder="留空自动生成"
                 maxLength={64}
+                aria-invalid={!!createError}
+                aria-describedby={createError ? 'create-error' : undefined}
                 value={createForm.custom_alias}
                 onChange={(e) => setCreateForm({ ...createForm, custom_alias: e.target.value })}
               />
@@ -819,12 +876,15 @@ export default function Links() {
               id="pwd"
               type="password"
               placeholder="设置后访问短链需要输入密码"
+              aria-invalid={!!createError}
+              aria-describedby={createError ? 'create-error' : undefined}
               value={createForm.password}
               onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
             />
           </div>
 
-          {createError && <ErrorText>{createError}</ErrorText>}
+          {/* 错误文案 id 与上面各字段的 aria-describedby 对应（屏幕阅读器可读出具体原因） */}
+          <div id="create-error">{createError && <ErrorText>{createError}</ErrorText>}</div>
 
           {createdUrl && (
             <div className="rounded-lg bg-green-50 px-3 py-2 text-sm text-green-700 dark:bg-green-900/30 dark:text-green-300">
@@ -877,6 +937,18 @@ export default function Links() {
             onChange={(e) => setImportText(e.target.value)}
             className="font-mono text-xs"
           />
+          {importFailures.length > 0 && (
+            <div className="max-h-48 overflow-y-auto rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-900/20 dark:text-red-300">
+              <p className="mb-1 font-medium">失败明细（最多显示 50 条）：</p>
+              <ul className="space-y-1">
+                {importFailures.map((item, index) => (
+                  <li key={`${item.target_url}-${index}`} className="break-all">
+                    {item.target_url || '（空行）'} — {item.error || '未知原因'}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       </Modal>
 

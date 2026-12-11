@@ -26,6 +26,10 @@ export interface Env {
   // 同一 IP 窗口内验证码发送次数上限 / 窗口秒数（默认 20 次 / 600 秒）
   RATE_LIMIT_SEND_IP_MAX?: string;
   RATE_LIMIT_SEND_IP_WINDOW?: string;
+  // 首次初始化令牌（可选）。配置后 /api/auth/init 与 send-code(purpose=init_admin)
+  // 必须携带一致的 init_token（请求体字段或 X-Init-Token 头），
+  // 避免部署完成到站长首次初始化之间被任意邮箱抢占最高权限账户。
+  INIT_TOKEN?: string;
 }
 
 // 用户角色（项目组管理员由 user_group_relations.role = 'admin' 表达）
@@ -41,6 +45,9 @@ export interface JWTPayload {
   role: UserRole;
   exp: number;
   iat: number;
+  // 令牌版本：与 users.token_version 比对，改口令后旧令牌立即失效。
+  // 迁移 0012 之前签发的令牌没有该字段，按 0 处理。
+  token_version?: number;
   // 运行时附加：该用户作为管理员的项目组 id（登录态下由中间件注入）
   managed_group_ids?: number[];
 }

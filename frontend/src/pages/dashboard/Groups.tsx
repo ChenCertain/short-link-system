@@ -14,7 +14,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react'
-import { groupsApi, usersApi } from '@/lib/api'
+import { groupsApi } from '@/lib/api'
 import type {
   GroupDetail,
   GroupMember,
@@ -22,7 +22,6 @@ import type {
   PermissionMap,
   ProjectGroup,
   ShortLink,
-  UserItem,
 } from '@/lib/types'
 import {
   Badge,
@@ -127,8 +126,6 @@ export default function Groups() {
     }
   }, [])
 
-  const [allUsers, setAllUsers] = useState<UserItem[]>([])
-
   const [createOpen, setCreateOpen] = useState(false)
   const [createForm, setCreateForm] = useState({ name: '', description: '', parent_id: '' })
   const [creating, setCreating] = useState(false)
@@ -150,6 +147,10 @@ export default function Groups() {
   // 移除成员确认
   const [removingMember, setRemovingMember] = useState<{ id: number; name: string } | null>(null)
   const [removeLoading, setRemoveLoading] = useState(false)
+
+  // 解绑组域名确认（解绑后组内短链立即无法通过该域名访问）
+  const [unbindTarget, setUnbindTarget] = useState<{ id: number; domain: string } | null>(null)
+  const [unbindLoading, setUnbindLoading] = useState(false)
 
   const [memberOpen, setMemberOpen] = useState(false)
   const [memberRole, setMemberRole] = useState<'member' | 'admin'>('member')
@@ -202,15 +203,6 @@ export default function Groups() {
   useEffect(() => {
     void loadGroups()
   }, [loadGroups])
-
-  // 用户列表仅超级管理员可获取
-  useEffect(() => {
-    if (!isSuperAdmin) return
-    usersApi
-      .list({ pageSize: 200 })
-      .then((data) => setAllUsers(data.users))
-      .catch(() => setAllUsers([]))
-  }, [isSuperAdmin])
 
   const loadDetail = useCallback(
     async (id: number) => {
@@ -429,12 +421,16 @@ export default function Groups() {
 
   const handleUnbindDomain = async (dId: number) => {
     if (!selectedId) return
+    setUnbindLoading(true)
     try {
       await groupsApi.unbindDomain(selectedId, dId)
       show('域名已解绑', 'success')
+      setUnbindTarget(null)
       await loadDetail(selectedId)
     } catch (err) {
       show((err as Error).message, 'error')
+    } finally {
+      setUnbindLoading(false)
     }
   }
 
@@ -453,6 +449,11 @@ export default function Groups() {
   const canDeleteGroup =
     isSuperAdmin
     || (!!detail?.group.parent_id && !detail?.is_direct_admin && can(detail?.permissions, 'group.delete'))
+
+  // 组内短链总数以 links_total 为准：links 明细只取最近 N 条，直接用 length 会在超过上限的组里少报
+  const groupLinksTotal = detail?.links_total ?? detail?.links.length ?? 0
+  const groupLinksTruncated = detail?.links_truncated === true
+    || groupLinksTotal > (detail?.links.length ?? 0)
 
   const openMemberModal = () => {
     setMemberRole('member')
@@ -488,33 +489,39 @@ export default function Groups() {
   // 已在组内的成员 ID，用于从候选里排除
   const memberIds = useMemo(() => new Set((detail?.members || []).map((m) => m.id)), [detail])
 
-  // 超级管理员：本地搜索全部用户；组管理员：必须输入完整邮箱精确查找（不允许浏览用户列表）
+  // 候选成员一律走服务端搜索（300ms 防抖）：
+  // 超管可模糊匹配；组管理员必须输入完整邮箱（后端只做精确匹配，避免枚举用户）。
+  // 之前超管拉 pageSize=200 再本地过滤，后端实际只返回 100 条，用户 >100 时搜不到老用户。
   useEffect(() => {
-    if (!memberOpen || isSuperAdmin || !selectedId) return
+    if (!memberOpen || !selectedId) return
     const kw = memberKeyword.trim()
-    if (!EMAIL_RE.test(kw)) {
+    if (!isSuperAdmin && !EMAIL_RE.test(kw)) {
       setMemberCandidates([])
       return
     }
+    let cancelled = false
     const timer = setTimeout(() => {
       groupsApi
-        .memberCandidates(selectedId, kw)
-        .then((data) => setMemberCandidates(data.users))
-        .catch(() => setMemberCandidates([]))
-    }, 250)
-    return () => clearTimeout(timer)
+        .memberCandidates(selectedId, kw || undefined)
+        .then((data) => {
+          if (!cancelled) setMemberCandidates(data.users)
+        })
+        .catch(() => {
+          if (!cancelled) setMemberCandidates([])
+        })
+    }, 300)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
   }, [memberOpen, isSuperAdmin, selectedId, memberKeyword])
 
-  const matchedUsers = useMemo(() => {
-    if (!isSuperAdmin) return memberCandidates
-    const kw = memberKeyword.trim().toLowerCase()
-    return allUsers
-      .filter((u) => !memberIds.has(u.id) && u.status === 'active')
-      .filter((u) => !kw || u.name.toLowerCase().includes(kw) || u.email.toLowerCase().includes(kw))
-  }, [isSuperAdmin, memberCandidates, allUsers, memberIds, memberKeyword])
-
-  const candidateList = isSuperAdmin ? matchedUsers.slice(0, 30) : matchedUsers
-  const matchCount = matchedUsers.length
+  // 已经在组内的成员不再出现在候选里（后端已过滤一次，这里再兜一层本地状态）
+  const candidateList = useMemo(
+    () => memberCandidates.filter((u) => !memberIds.has(u.id)),
+    [memberCandidates, memberIds],
+  )
+  const matchCount = candidateList.length
 
   return (
     <div className="space-y-5">
@@ -645,7 +652,7 @@ export default function Groups() {
               <Card>
                 <CardHeader
                   title="组内短链"
-                  description={`共 ${detail.links.length} 条，组内成员均可查看`}
+                  description={`共 ${groupLinksTotal} 条${groupLinksTruncated ? `，当前仅显示最近 ${detail.links.length} 条` : ''}，组内成员均可查看`}
                 />
                 {detail.links.length === 0 ? (
                   <EmptyState
@@ -684,10 +691,10 @@ export default function Groups() {
                                 {l.name || '（未命名）'}
                               </p>
                               {/* 移动端：目标链接与创建人以子行展示（桌面端有独立列） */}
-                              <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-500 md:hidden" title={l.target_url}>
+                              <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-400 md:hidden" title={l.target_url}>
                                 {l.target_url}
                               </p>
-                              <p className="truncate text-xs text-gray-400 dark:text-gray-500 md:hidden">
+                              <p className="truncate text-xs text-gray-400 dark:text-gray-400 md:hidden">
                                 创建人：{l.creator_name || '-'}
                               </p>
                             </td>
@@ -715,7 +722,7 @@ export default function Groups() {
                                 >
                                   <ChevronRight className="h-4 w-4" />
                                 </Link>
-                                {l.can_manage && (
+                                {(l.can_edit ?? l.can_manage) && (
                                   <button
                                     onClick={() => setEditingLink(l)}
                                     className="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-brand-600 dark:hover:bg-gray-800"
@@ -859,7 +866,7 @@ export default function Groups() {
                         <StatusBadge status={d.status} />
                         {canManageDomain && (
                           <button
-                            onClick={() => handleUnbindDomain(d.id)}
+                            onClick={() => setUnbindTarget({ id: d.id, domain: d.domain })}
                             className="rounded p-1 text-gray-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20"
                             title="解绑"
                           >
@@ -1402,6 +1409,17 @@ export default function Groups() {
         loading={removeLoading}
         onCancel={() => setRemovingMember(null)}
         onConfirm={handleRemoveMember}
+      />
+
+      {/* 解绑域名：组内使用该域名的短链会立即失去该访问入口，需二次确认 */}
+      <ConfirmDialog
+        open={!!unbindTarget}
+        title="解绑域名"
+        description={`确定把「${unbindTarget?.domain}」从「${detail?.group.name || '当前项目组'}」解绑吗？解绑后组内短链将无法再通过该域名访问，且组内成员创建短链时也无法选择它。`}
+        confirmText="确认解绑"
+        loading={unbindLoading}
+        onCancel={() => setUnbindTarget(null)}
+        onConfirm={() => unbindTarget && void handleUnbindDomain(unbindTarget.id)}
       />
     </div>
   )

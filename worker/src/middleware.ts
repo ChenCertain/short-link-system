@@ -38,16 +38,32 @@ export const authMiddleware = createMiddleware<{
 
   // 每次请求都读取账号状态与最新角色：
   // - 禁用账号后旧 JWT 立即失效，不能继续调用接口；
-  // - 角色被调整后以数据库为准，避免旧 token 保留超级管理员权限直到过期。
-  const account = await c.env.DB.prepare('SELECT email, role, status FROM users WHERE id = ?')
-    .bind(payload.user_id)
-    .first<{ email: string; role: string; status: string }>();
+  // - 角色被调整后以数据库为准，避免旧 token 保留超级管理员权限直到过期；
+  // - 改口令 / 管理员重置口令后 token_version 自增，旧 JWT 立即失效（审计 C-3）。
+  // 迁移 0012 未执行（无 token_version 列）时降级为不校验版本，其余判断不变。
+  let account: { email: string; role: string; status: string; token_version?: number } | null = null;
+  try {
+    account = await c.env.DB.prepare('SELECT email, role, status, token_version FROM users WHERE id = ?')
+      .bind(payload.user_id)
+      .first<{ email: string; role: string; status: string; token_version?: number }>();
+  } catch {
+    account = await c.env.DB.prepare('SELECT email, role, status FROM users WHERE id = ?')
+      .bind(payload.user_id)
+      .first<{ email: string; role: string; status: string; token_version?: number }>();
+  }
   if (!account) {
     return jsonResponse({ error: '账户不存在，请重新登录' }, 401);
   }
   if (account.status === 'disabled') {
     // 用 401 让前端清理本地令牌并回到登录页（登录接口本身仍会返回 403）
     return jsonResponse({ error: '账户已被禁用', code: 'ACCOUNT_DISABLED' }, 401);
+  }
+
+  // 令牌版本比对：改口令后旧令牌立即 401（401 会让前端清空本地令牌并回登录页）
+  const currentTokenVersion = Number(account.token_version ?? 0);
+  const tokenVersion = Number(payload.token_version ?? 0);
+  if (currentTokenVersion !== tokenVersion) {
+    return jsonResponse({ error: '登录状态已失效，请重新登录', code: 'TOKEN_REVOKED' }, 401);
   }
 
   // 兼容历史 token：project_admin 角色已废弃，统一按普通用户处理

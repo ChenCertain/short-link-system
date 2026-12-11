@@ -4,7 +4,7 @@
 
 import { Hono } from 'hono';
 import type { Env, JWTPayload } from '../types';
-import { jsonResponse, hashPassword, parseIntClamped } from '../utils';
+import { jsonResponse, hashPassword, parseIntClamped, validatePasswordStrength, bumpTokenVersion } from '../utils';
 import { authMiddleware, requireGlobalPermission, logAudit } from '../middleware';
 import { invalidateLinkCache } from '../cache';
 import {
@@ -197,8 +197,11 @@ users.post('/', requireGlobalPermission('user.manage'), async (c) => {
   if (name.length > NAME_MAX_LENGTH) {
     return jsonResponse({ error: `用户名最长 ${NAME_MAX_LENGTH} 个字符` }, 400);
   }
-  if (password && password.length < 8) {
-    return jsonResponse({ error: '密码长度至少 8 位' }, 400);
+  if (password) {
+    const passwordError = validatePasswordStrength(password, email);
+    if (passwordError) {
+      return jsonResponse({ error: passwordError }, 400);
+    }
   }
   if (!['super_admin', 'user'].includes(body.role)) {
     return jsonResponse({ error: '无效的角色' }, 400);
@@ -304,7 +307,7 @@ users.put('/:id', requireGlobalPermission('user.manage'), async (c) => {
   }>();
   const currentUser = c.get('user');
 
-  const user = await c.env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first<{ id: number; role: string; is_root?: number }>();
+  const user = await c.env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first<{ id: number; role: string; email?: string; is_root?: number }>();
   if (!user) {
     return jsonResponse({ error: '用户不存在' }, 404);
   }
@@ -394,8 +397,9 @@ users.put('/:id', requireGlobalPermission('user.manage'), async (c) => {
     );
   }
   if (body.password) {
-    if (body.password.length < 8) {
-      return jsonResponse({ error: '密码长度至少 8 位' }, 400);
+    const passwordError = validatePasswordStrength(body.password, user.email);
+    if (passwordError) {
+      return jsonResponse({ error: passwordError }, 400);
     }
     const hash = await hashPassword(body.password);
     updates.push('password_hash = ?');
@@ -411,6 +415,12 @@ users.put('/:id', requireGlobalPermission('user.manage'), async (c) => {
   params.push(userId);
 
   await c.env.DB.prepare(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`).bind(...params).run();
+
+  // 管理员重置口令后吊销该用户已签发的令牌（审计 C-3）：
+  // token_version 自增后，受害者账号上残留的旧 JWT 下一次请求即 401。
+  if (body.password) {
+    await bumpTokenVersion(c.env.DB, userId);
+  }
 
   // 审核配置变更后，同步该用户「待审核短链」的审核归属
   if (body.require_review !== undefined || body.review_by) {
@@ -603,7 +613,7 @@ users.get('/:id', async (c) => {
 
   const links = await c.env.DB.prepare(
     `SELECT sl.id, sl.short_code, sl.target_url, sl.name, sl.status, sl.click_count, sl.created_at,
-      sl.custom_alias, sl.redirect_type, sl.expires_at, sl.domain_id,
+      sl.custom_alias, sl.redirect_type, sl.expires_at, sl.domain_id, sl.review_status,
       sl.group_id, d.domain as domain_name, pg.name as group_name
      FROM short_links sl
      LEFT JOIN domains d ON sl.domain_id = d.id
@@ -748,6 +758,7 @@ users.get('/:id/links', async (c) => {
 
   const rows = await c.env.DB.prepare(
     `SELECT sl.id, sl.short_code, sl.target_url, sl.name, sl.status, sl.click_count, sl.created_at,
+      sl.custom_alias, sl.redirect_type, sl.expires_at, sl.domain_id, sl.review_status,
       sl.group_id, d.domain as domain_name, pg.name as group_name
      FROM short_links sl
      LEFT JOIN domains d ON sl.domain_id = d.id

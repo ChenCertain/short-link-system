@@ -8,6 +8,7 @@ build/
 # Cloudflare
 .wrangler/
 .dev.vars
+.dev.vars.*
 # 多实例部署时由 scripts/gen-wrangler.mjs 生成的实例配置
 worker/wrangler.build.toml
 # 注意：worker/wrangler.toml 需要提交到仓库（仅含资源 ID，不含密钥）
@@ -16,6 +17,11 @@ worker/wrangler.build.toml
 .env
 .env.local
 .env.*.local
+# 例外：.env.example 是提交到仓库的模板（只含变量名与说明，不含任何真实值）
+!.env.example
+
+# 协作 / 工具本地状态（不进仓库）
+.agent-teams/
 
 # Editor
 .vscode/

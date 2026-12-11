@@ -13,10 +13,12 @@ import {
   getManagedGroupIds,
   expandGroupIdsWithDescendants,
   hasGroupPermission,
-  getGroupPermissionsForMembers,
+  isDirectGroupAdminOf,
+  getEffectiveGroupRoles,
   getGroupPermissionsForGroups,
   parsePermissionJson,
   resolveReviewGroupId,
+  chunkArray,
 } from '../permissions';
 
 const members = new Hono<{ Bindings: Env; Variables: { user: JWTPayload } }>();
@@ -78,22 +80,31 @@ members.get('/scope', async (c) => {
     return jsonResponse({ is_super_admin: isSuperAdmin, groups: [] });
   }
 
-  const placeholders = scopeIds.map(() => '?').join(',');
-  const rows = await c.env.DB.prepare(
-    `SELECT ugr.group_id, ugr.role as group_role, ugr.permissions as permissions_override, ugr.created_at as joined_at,
-      u.id, u.email, u.name, u.role, u.status, u.last_login_at, u.last_login_ip,
-      u.require_review, u.review_by,
-      (SELECT COUNT(*) FROM short_links WHERE created_by = u.id AND group_id = ugr.group_id) AS link_count
-     FROM user_group_relations ugr
-     JOIN users u ON ugr.user_id = u.id
-     WHERE ugr.group_id IN (${placeholders})
-     ORDER BY CASE ugr.role WHEN 'admin' THEN 0 ELSE 1 END, ugr.created_at ASC`,
-  )
-    .bind(...scopeIds)
-    .all<MemberRow>();
+  // 分块查询：管理范围内组数量大时，单条语句的绑定参数会超过 D1 上限
+  const scopeRows: MemberRow[] = [];
+  for (const chunk of chunkArray(scopeIds)) {
+    const placeholders = chunk.map(() => '?').join(',');
+    const part = await c.env.DB.prepare(
+      `SELECT ugr.group_id, ugr.role as group_role, ugr.permissions as permissions_override, ugr.created_at as joined_at,
+        u.id, u.email, u.name, u.role, u.status, u.last_login_at, u.last_login_ip,
+        u.require_review, u.review_by,
+        (SELECT COUNT(*) FROM short_links WHERE created_by = u.id AND group_id = ugr.group_id) AS link_count
+       FROM user_group_relations ugr
+       JOIN users u ON ugr.user_id = u.id
+       WHERE ugr.group_id IN (${placeholders})`,
+    )
+      .bind(...chunk)
+      .all<MemberRow>();
+    scopeRows.push(...part.results);
+  }
+  // 顺序与单条查询保持一致：管理员在前，再按加入时间
+  scopeRows.sort(
+    (a, b) => (a.group_role === b.group_role ? a.joined_at - b.joined_at
+      : a.group_role === 'admin' ? -1 : 1),
+  );
 
   const byGroup = new Map<number, MemberRow[]>();
-  for (const row of rows.results) {
+  for (const row of scopeRows) {
     const list = byGroup.get(row.group_id) || [];
     list.push(row);
     byGroup.set(row.group_id, list);
@@ -115,6 +126,9 @@ members.get('/scope', async (c) => {
     ? null
     : await getGroupPermissionsForGroups(c.env.DB, currentUser.user_id, scopeIds);
 
+  // 一次算出范围内所有成员在各组的生效身份：固定 2 次查询，替换原先「每组 2 次」的循环
+  const effectiveRoles = await getEffectiveGroupRoles(c.env.DB, scopeIds);
+
   const result = [];
   for (const gid of scopeIds) {
     const group = byId.get(gid);
@@ -126,20 +140,23 @@ members.get('/scope', async (c) => {
     const canRemoveMember = isSuperAdmin || myPerms['group.member.remove'] === true;
     const canCreateUser = isSuperAdmin || myPerms['group.user.create'] === true;
     const isDirect = directAdminGroups.has(gid);
-    // 最后登录 IP / 时间属于敏感信息，仅超管与具备「配置成员权限」的管理员可见
-    const canViewSensitive = isSuperAdmin || canConfigPermission;
+    // 生效身份为管理员（含父组继承）才算该组的管理者
+    const myEffectiveRole = isSuperAdmin
+      ? 'admin'
+      : effectiveRoles.get(`${gid}:${currentUser.user_id}`) ?? null;
+    const isManagerOfGroup = myEffectiveRole === 'admin';
+    // 最后登录 IP / 权限覆盖项属于敏感信息：必须同时是「该组管理者」且具备「配置成员权限」权限。
+    // 只有权限覆盖项的普通成员不再能读到他人的登录 IP 与权限明细。
+    const canViewSensitive = isSuperAdmin || (isManagerOfGroup && canConfigPermission);
+    // 审核开关是账号级设置（影响该用户在所有组），仅上级管理员或超级管理员可改，
+    // 与自己直接管理的组平级时一律不可改（含改自己）。
+    const canConfigOthersReview = isSuperAdmin || (canConfigPermission && !isDirect);
 
-    // 一次性算出该组所有成员的生效身份，避免逐成员串行查询祖链
     const groupRows = byGroup.get(gid) || [];
-    const permissionBatch = await getGroupPermissionsForMembers(
-      c.env.DB,
-      groupRows.map((member) => member.id),
-      gid,
-    );
 
     const groupMembers = [];
     for (const row of groupRows) {
-      const permissionRole = permissionBatch[row.id]?.role || row.group_role;
+      const permissionRole = effectiveRoles.get(`${gid}:${row.id}`) || row.group_role;
       const isSelf = row.id === currentUser.user_id;
       // 同级管理员（我直接管这个组，对方也是管理员）之间不能互相操作
       const sameLevelAdmin = isDirect && row.group_role === 'admin' && !isSuperAdmin;
@@ -151,7 +168,7 @@ members.get('/scope', async (c) => {
         status: row.status,
         group_role: row.group_role,
         permission_role: permissionRole || row.group_role,
-        permissions_override: parsePermissionJson(row.permissions_override),
+        permissions_override: canViewSensitive ? parsePermissionJson(row.permissions_override) : {},
         joined_at: row.joined_at,
         last_login_at: canViewSensitive ? row.last_login_at : null,
         last_login_ip: canViewSensitive ? row.last_login_ip : null,
@@ -162,12 +179,8 @@ members.get('/scope', async (c) => {
         can_edit_permission: canConfigPermission && !sameLevelAdmin && (!isSelf || isSuperAdmin),
         can_edit_role: canSetRole && !sameLevelAdmin && (!isSelf || isSuperAdmin),
         can_remove: canRemoveMember && !sameLevelAdmin && (!isSelf || isSuperAdmin),
-        // 审核方式是该用户的全局设置；普通用户不能改自己，同级管理员需上级处理
-        can_config_review:
-          canConfigPermission &&
-          !sameLevelAdmin &&
-          (!isSelf || isSuperAdmin) &&
-          row.role !== 'super_admin',
+        // 审核方式是该用户的账号级设置：不能改自己，同级管理员也改不了（需上级处理）
+        can_config_review: canConfigOthersReview && !isSelf && row.role !== 'super_admin',
       });
     }
 
@@ -305,6 +318,12 @@ members.put('/groups/:groupId/members/:userId/review', async (c) => {
     review_by?: 'auto' | 'parent' | 'super_admin';
   }>();
 
+  // 不能修改自己的审核方式：require_review 是账号级开关，任何管理员都不应能给自己
+  // 关掉审核（否则超管/上级设定的「必须审核」可被本人一键解除）。
+  if (userId === currentUser.user_id) {
+    return jsonResponse({ error: '不能修改自己的审核方式' }, 403);
+  }
+
   if (!isSuperAdmin) {
     const managed = await getManagedGroupIds(c.env.DB, currentUser.user_id);
     const scope = await expandGroupIdsWithDescendants(c.env.DB, managed);
@@ -314,6 +333,14 @@ members.put('/groups/:groupId/members/:userId/review', async (c) => {
     if (!(await hasGroupPermission(c.env.DB, currentUser.user_id, groupId, 'group.member.permission'))) {
       return jsonResponse({ error: '你没有配置成员审核方式的权限' }, 403);
     }
+    // require_review / review_by 作用于该用户在**所有**项目组的建链行为，
+    // 属于账号级设置：直接管理该组的同级管理员不得修改他人，只允许上级管理员处理。
+    if (await isDirectGroupAdminOf(c.env.DB, currentUser.user_id, groupId)) {
+      return jsonResponse(
+        { error: '审核方式是账号级设置，需由上级项目组管理员或超级管理员配置' },
+        403,
+      );
+    }
   }
 
   const relation = await c.env.DB.prepare('SELECT role FROM user_group_relations WHERE user_id = ? AND group_id = ?')
@@ -321,20 +348,15 @@ members.put('/groups/:groupId/members/:userId/review', async (c) => {
     .first<{ role: 'admin' | 'member' }>();
   if (!relation) return jsonResponse({ error: '该用户不属于此项目组' }, 404);
 
-  const target = await c.env.DB.prepare('SELECT role FROM users WHERE id = ?')
+  const target = await c.env.DB.prepare('SELECT role, status FROM users WHERE id = ?')
     .bind(userId)
-    .first<{ role: string }>();
+    .first<{ role: string; status: string }>();
   if (!target) return jsonResponse({ error: '用户不存在' }, 404);
+  if (target.status === 'disabled') {
+    return jsonResponse({ error: '该账号已被禁用，请先启用账号' }, 400);
+  }
   if (target.role === 'super_admin') {
     return jsonResponse({ error: '超级管理员创建的短链无需审核' }, 400);
-  }
-
-  // 同级管理员之间不能互相配置审核方式（需上级管理员或超级管理员）
-  if (!isSuperAdmin && relation.role === 'admin') {
-    const managed = await getManagedGroupIds(c.env.DB, currentUser.user_id);
-    if (managed.includes(groupId) && userId !== currentUser.user_id) {
-      return jsonResponse({ error: '同级组管理员的审核方式需由上级管理员或超级管理员配置' }, 403);
-    }
   }
 
   const updates: string[] = [];

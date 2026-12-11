@@ -4,7 +4,7 @@ import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxi
 import { Globe2, TrendingUp } from 'lucide-react'
 import { statsApi } from '@/lib/api'
 import type { OverviewStats, StatsGeo, StatsScopeInfo, TopLinkItem } from '@/lib/types'
-import { Card, CardHeader, LoadingBlock } from '@/components/ui'
+import { Card, CardHeader, Button, LoadingBlock } from '@/components/ui'
 import WorldMap from '@/components/WorldMap'
 import RegionRanking from '@/components/RegionRanking'
 import { groupSelectOptions } from '@/lib/groups'
@@ -20,6 +20,8 @@ export default function Analytics() {
   const [days, setDays] = useState(30)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  // 重试计数：只用于让下方 effect 重新跑一次（保留其取消过期响应的能力）
+  const [reloadToken, setReloadToken] = useState(0)
 
   const groupOptions = useMemo(() => (scope ? groupSelectOptions(scope.groups) : []), [scope])
 
@@ -58,7 +60,7 @@ export default function Analytics() {
     return () => {
       cancelled = true
     }
-  }, [scope, groupId, days])
+  }, [scope, groupId, days, reloadToken])
 
   if (error && !stats) {
     return (
@@ -86,6 +88,15 @@ export default function Analytics() {
 
   return (
     <div className="space-y-5">
+      {/* 已有数据时刷新失败：显示可重试错误条，避免把上一次结果误当成新条件的结果 */}
+      {error && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-700 dark:border-amber-900/60 dark:bg-amber-900/20 dark:text-amber-200">
+          <span>数据刷新失败：{error}</span>
+          <Button variant="outline" size="sm" onClick={() => setReloadToken((v) => v + 1)}>
+            重试
+          </Button>
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold text-gray-900 dark:text-gray-100">指标统计</h1>

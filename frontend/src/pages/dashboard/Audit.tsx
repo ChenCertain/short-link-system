@@ -24,6 +24,11 @@ export default function Audit() {
     setError('')
     try {
       const data = await auditApi.list({ page, pageSize, action, keyword: appliedKeyword })
+      // 末页被过滤/清空时自动回退一页，避免停在「暂无操作记录」且分页条消失
+      if (data.logs.length === 0 && page > 1 && data.total > 0) {
+        setPage((prev) => Math.max(1, prev - 1))
+        return
+      }
       setLogs(data.logs)
       setTotal(data.total)
     } catch (err) {

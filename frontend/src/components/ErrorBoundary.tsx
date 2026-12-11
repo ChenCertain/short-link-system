@@ -38,9 +38,13 @@ export default class ErrorBoundary extends Component<Props, State> {
           <p className="mt-2 text-sm text-gray-500 dark:text-gray-400">
             页面渲染时发生错误，请刷新重试。若持续出现，请联系管理员。
           </p>
-          <p className="mt-3 break-all rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-400 dark:bg-gray-800/60">
-            {error.message}
-          </p>
+          {/* 仅开发环境暴露具体错误信息；生产构建里 DEV 为 false，这段不会渲染，
+              避免把内部字段名 / 实现细节泄漏给最终用户（详细堆栈只进 console）。 */}
+          {import.meta.env.DEV && (
+            <p className="mt-3 break-all rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-400 dark:bg-gray-800/60">
+              {error.message}
+            </p>
+          )}
           <div className="mt-5 flex justify-center gap-3">
             <button
               onClick={this.handleReload}

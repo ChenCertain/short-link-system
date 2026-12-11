@@ -163,10 +163,17 @@ export default function Profile() {
 
     setSavingPassword(true)
     try {
-      await profileApi.updatePassword({
+      const res = await profileApi.updatePassword({
         old_password: passwordSet ? oldPassword : undefined,
         new_password: newPassword,
       })
+      // 改密会让旧 JWT 的 token_version 失效（旧令牌在下一次请求就会被 401 拒绝）。
+      // 这里立刻换用接口返回的新令牌并刷新登录态，避免「改完密码马上被踢回登录页」；
+      // 老版本后端不返回 token 时保持原行为（继续沿用当前令牌）。
+      if (res.token) {
+        setToken(res.token)
+        await refresh()
+      }
       setOldPassword('')
       setNewPassword('')
       setConfirmPassword('')
@@ -270,7 +277,7 @@ export default function Profile() {
             <p className="mt-1 text-sm text-gray-900 dark:text-gray-100">
               {formatDateTime(profile.last_login_at)}
               {profile.last_login_ip && (
-                <span className="ml-2 text-xs text-gray-400 dark:text-gray-500">{profile.last_login_ip}</span>
+                <span className="ml-2 text-xs text-gray-400 dark:text-gray-400">{profile.last_login_ip}</span>
               )}
             </p>
           </div>
@@ -405,7 +412,7 @@ export default function Profile() {
         </form>
       </Card>
 
-      <p className="flex items-center gap-1.5 text-xs text-gray-400 dark:text-gray-500">
+      <p className="flex items-center gap-1.5 text-xs text-gray-400 dark:text-gray-400">
         <UserRound className="h-3.5 w-3.5" />
         如需停用账户或变更角色，请联系系统管理员
       </p>

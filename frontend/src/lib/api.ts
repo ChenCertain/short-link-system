@@ -70,14 +70,18 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   }
 
   if (!resp.ok) {
+    // 后端有些接口（如域名验证）失败时只返回 message，不返回 error，
+    // 这里两种字段都认，否则用户只能看到「请求失败 (400)」而看不到真正原因。
+    const payload = data as { error?: string; message?: string; code?: string } | null
     const message =
-      (data as { error?: string } | null)?.error ||
+      payload?.error ||
+      payload?.message ||
       (typeof data === 'string' ? data : `请求失败 (${resp.status})`)
     if (resp.status === 401 && getToken()) {
       clearToken()
       window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT))
     }
-    throw new ApiError(message, resp.status, (data as { code?: string } | null)?.code)
+    throw new ApiError(message, resp.status, payload?.code)
   }
 
   return data as T
@@ -127,7 +131,9 @@ export const profileApi = {
   sendEmailCode: (email: string) =>
     post<{ success: boolean; message: string; dev_code?: string }>('/api/profile/email-code', { email }),
   updatePassword: (payload: { old_password?: string; new_password: string }) =>
-    put<{ success: boolean; password_set: boolean }>('/api/profile/password', payload),
+    // 后端改密会 bump token_version 让旧 JWT 失效，同时下发新令牌；
+    // 旧版本接口不返回 token，故声明为可选，前端按需消费。
+    put<{ success: boolean; password_set: boolean; token?: string }>('/api/profile/password', payload),
 }
 
 // ============ 公开 ============
@@ -278,9 +284,7 @@ export interface ScopedMemberGroup {
   member_count: number
   /** 是否为自己直接管理的组（同级组）；子组为 false */
   is_direct: boolean
-  can_config_permission: boolean
   can_set_role: boolean
-  can_remove_member: boolean
   can_create_user: boolean
   members: ScopedMember[]
 }
@@ -361,7 +365,6 @@ export const linksApi = {
       domains: { id: number; domain: string }[]
       creators: { id: number; name: string; email: string }[]
     }>('/api/links/filter-options'),
-  detail: (id: number) => get<{ link: ShortLink }>(`/api/links/${id}`),
   create: (payload: {
     target_url: string
     name?: string

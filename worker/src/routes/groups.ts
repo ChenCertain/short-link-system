@@ -26,6 +26,7 @@ import {
   getManagedScopeIds,
   parsePermissionJson,
   buildPermissionMap,
+  chunkArray,
   GROUP_PERMISSION_KEYS,
 } from '../permissions';
 
@@ -227,6 +228,19 @@ groups.get('/:id', async (c) => {
   ).bind(groupId).all();
 
   // 项目组内的短链（返回编辑所需字段，并标记当前用户是否可操作）
+  // 明细只取最近 200 条：总条数单独统计，前端据此提示「仅显示最近 N 条」，
+  // 否则前端拿 detail.links.length 当总数，超过 200 条的组会被少报。
+  const GROUP_LINKS_LIMIT = 200;
+  const canViewGroupLinks = isSuperAdmin || permissions['link.view.group'] === true;
+  const linkTotalRow = await c.env.DB.prepare(
+    canViewGroupLinks
+      ? 'SELECT COUNT(*) as total FROM short_links WHERE group_id = ?'
+      : 'SELECT COUNT(*) as total FROM short_links WHERE group_id = ? AND created_by = ?'
+  )
+    .bind(...(canViewGroupLinks ? [groupId] : [groupId, currentUser.user_id]))
+    .first<{ total: number }>();
+  const linksTotal = linkTotalRow?.total || 0;
+
   const links = await c.env.DB.prepare(
     `SELECT sl.id, sl.short_code, sl.target_url, sl.name, sl.custom_alias, sl.status,
       sl.redirect_type, sl.created_by, sl.group_id, sl.domain_id, sl.expires_at,
@@ -238,7 +252,7 @@ groups.get('/:id', async (c) => {
      LEFT JOIN users u ON sl.created_by = u.id
      WHERE sl.group_id = ?
      ORDER BY sl.created_at DESC
-     LIMIT 200`
+     LIMIT ${GROUP_LINKS_LIMIT}`
   ).bind(groupId).all<{ created_by: number }>();
 
   // 子组：父组级（成员或管理员）都可查看全部子组
@@ -246,10 +260,11 @@ groups.get('/:id', async (c) => {
     'SELECT id, name, description FROM project_groups WHERE parent_id = ?'
   ).bind(groupId).all();
 
-  // 成员 IP / 生效权限属于敏感信息，仅对具备「配置成员权限」的用户开放
-  const canViewMemberDetail = isSuperAdmin || permissions['group.member.permission'] === true;
+  // 成员 IP / 生效权限属于敏感信息：必须同时是「该组（含父组继承）的管理员」且具备
+  // 「配置成员权限」权限才可见，仅有权限覆盖项的普通成员拿不到他人的登录 IP 与权限明细
+  const canViewMemberDetail =
+    isSuperAdmin || (canManage && permissions['group.member.permission'] === true);
   // 组内短链列表：没有「查看组内短链」权限时只能看到自己创建的
-  const canViewGroupLinks = isSuperAdmin || permissions['link.view.group'] === true;
   const visibleLinks = canViewGroupLinks
     ? links.results
     : links.results.filter((row) => row.created_by === currentUser.user_id);
@@ -271,8 +286,18 @@ groups.get('/:id', async (c) => {
       const own = row.created_by === currentUser.user_id;
       const canEditAny = isSuperAdmin || permissions['link.update.any'] === true;
       const canEditOwn = isSuperAdmin || permissions['link.update.own'] === true;
-      return { ...row, can_manage: canEditAny || (own && canEditOwn) };
+      const canDeleteAny = isSuperAdmin || permissions['link.delete.any'] === true;
+      const canDeleteOwn = isSuperAdmin || permissions['link.delete.own'] === true;
+      return {
+        ...row,
+        can_manage: canEditAny || (own && canEditOwn),
+        can_edit: canEditAny || (own && canEditOwn),
+        can_delete: canDeleteAny || (own && canDeleteOwn),
+      };
     }),
+    // 组内短链总数与是否被 LIMIT 截断（前端提示「仅显示最近 N 条」用）
+    links_total: linksTotal,
+    links_truncated: visibleLinks.length < linksTotal,
     subGroups: subGroups.results,
     can_manage: canManage,
     // 是否可查看成员 IP / 权限明细（前端据此隐藏敏感信息）
@@ -356,15 +381,21 @@ groups.get('/:id/bindable-domains', async (c) => {
     return jsonResponse({ domains: [] });
   }
 
-  const placeholders = allowedIds.map(() => '?').join(',');
-  const rows = await c.env.DB.prepare(
-    `SELECT d.id, d.domain, d.status FROM domains d
-     WHERE d.id IN (${placeholders}) AND d.type IN ('short_link', 'both') AND d.status = 'active'
-       AND ${notBoundHere}
-     ORDER BY d.domain ASC`,
-  ).bind(...allowedIds, groupId).all();
+  const rows: { id: number; domain: string; status: string }[] = [];
+  // 分块绑定：管理范围内域名较多时，单条语句的绑定参数会超过 D1 上限
+  for (const chunk of chunkArray(allowedIds)) {
+    const placeholders = chunk.map(() => '?').join(',');
+    const result = await c.env.DB.prepare(
+      `SELECT d.id, d.domain, d.status FROM domains d
+       WHERE d.id IN (${placeholders}) AND d.type IN ('short_link', 'both') AND d.status = 'active'
+         AND ${notBoundHere}
+       ORDER BY d.domain ASC`,
+    ).bind(...chunk, groupId).all<{ id: number; domain: string; status: string }>();
+    rows.push(...result.results);
+  }
+  rows.sort((a, b) => a.domain.localeCompare(b.domain));
 
-  return jsonResponse({ domains: rows.results });
+  return jsonResponse({ domains: rows });
 });
 
 // ========== 创建项目组（超级管理员可建顶级组，项目组管理员仅可在自己管理的组下建子组） ==========
@@ -582,21 +613,42 @@ groups.post('/:id/members', async (c) => {
     return jsonResponse({ error: '请指定用户' }, 400);
   }
 
+  // 不能把自己加入项目组：
+  // 一方面「自己给自己发授权」本身就是提权路径，另一方面自建关系会改变同级管理员判定
+  // （isDirectGroupAdminOf），让权限链上的收紧项在子组里失效。
+  if (body.user_id === currentUser.user_id) {
+    return jsonResponse({ error: '不能把自己加入项目组' }, 400);
+  }
+
   const group = await c.env.DB.prepare('SELECT id FROM project_groups WHERE id = ?').bind(groupId).first();
   if (!group) {
     return jsonResponse({ error: '项目组不存在' }, 404);
   }
 
-  const user = await c.env.DB.prepare('SELECT id FROM users WHERE id = ?').bind(body.user_id).first();
+  // 只允许加入启用状态的账号，禁用账号不能获得新的组成员身份
+  const user = await c.env.DB.prepare('SELECT id, status FROM users WHERE id = ?')
+    .bind(body.user_id)
+    .first<{ id: number; status: string }>();
   if (!user) {
     return jsonResponse({ error: '用户不存在' }, 404);
   }
+  if (user.status === 'disabled') {
+    return jsonResponse({ error: '该账号已被禁用，不能加入项目组' }, 400);
+  }
 
-  // 组管理员默认只能添加普通成员；拥有「设置成员身份」权限时可以直接添加子组管理员
+  // 组管理员默认只能添加普通成员；拥有「设置成员身份」权限时可以直接添加子组管理员。
+  // 与自己直接管理的组平级时不能任命管理员（否则同级管理员互相任命后，谁也无法再移除对方，
+  // 只能等超级管理员收尾），这条规则与成员创建接口（members.ts）保持一致。
   const canGrantAdmin =
     isSuperAdmin || (await hasGroupPermission(c.env.DB, currentUser.user_id, groupId, 'group.member.role'));
   if (body.role === 'admin' && !canGrantAdmin) {
     return jsonResponse({ error: '你没有设置组管理员的权限' }, 403);
+  }
+  if (body.role === 'admin' && !isSuperAdmin) {
+    const managed = await getManagedGroupIds(c.env.DB, currentUser.user_id);
+    if (managed.includes(groupId)) {
+      return jsonResponse({ error: '同级组内只能添加普通成员，组管理员请在子组内设置' }, 403);
+    }
   }
   const role: 'admin' | 'member' = body.role === 'admin' ? 'admin' : 'member';
 
@@ -706,9 +758,11 @@ groups.delete('/:id/members/:userId', async (c) => {
     return jsonResponse({ error: '该用户不在项目组中' }, 404);
   }
 
-  // 组管理员不能移除其他管理员（避免互相踢人），只能由超级管理员处理
+  // 同级组管理员不能移除其他管理员（避免互相踢人），上级（父组）管理员可以移除子组管理员
   if (!isSuperAdmin && target.role === 'admin') {
-    return jsonResponse({ error: '项目组管理员成员需由超级管理员移除' }, 403);
+    if (await isDirectGroupAdminOf(c.env.DB, currentUser.user_id, groupId)) {
+      return jsonResponse({ error: '同级组管理员需由上级管理员或超级管理员移除' }, 403);
+    }
   }
 
   await c.env.DB.prepare('DELETE FROM user_group_relations WHERE user_id = ? AND group_id = ?').bind(userId, groupId).run();
@@ -837,19 +891,35 @@ groups.get('/:id/members/:userId/overview', async (c) => {
     return jsonResponse({ error: '该用户不在项目组中' }, 404);
   }
 
-  // 可见范围：超管为全部组，组管理员为自己管理的组及子组
+  // 可见范围：超管为全部组，组管理员为自己管理的组及子组。
+  // 管理范围为空时不能再拼 `IN ()`（SQL 语法错误 → 500），直接返回空结果。
   const scopeIds = isSuperAdmin ? null : await getManagedScopeIds(c.env.DB, currentUser.user_id);
-  const scopePlaceholders = scopeIds ? scopeIds.map(() => '?').join(',') : '';
-  const scopeFilter = scopeIds ? ` AND pg.id IN (${scopePlaceholders})` : '';
-  const scopeParams: number[] = scopeIds || [];
+  if (scopeIds && scopeIds.length === 0) {
+    return jsonResponse({
+      user: { ...(member as Record<string, unknown>), last_login_location: null },
+      groups: [],
+      link_summary: { total: 0, active: 0, clicks: 0 },
+      links: [],
+      scope_group_ids: [],
+    });
+  }
+  const scopeIdsSafe = scopeIds ?? [];
 
-  const groups = await c.env.DB.prepare(
-    `SELECT pg.id, pg.name, pg.parent_id, ugr.role as group_role, ugr.created_at as joined_at
-     FROM user_group_relations ugr
-     JOIN project_groups pg ON ugr.group_id = pg.id
-     WHERE ugr.user_id = ?${scopeFilter}
-     ORDER BY pg.id ASC`
-  ).bind(userId, ...scopeParams).all<{ id: number; name: string; parent_id: number | null }>();
+  type GroupRowOfMember = { id: number; name: string; parent_id: number | null; group_role: string; joined_at: number };
+  const groups: { results: GroupRowOfMember[] } = { results: [] };
+  // 分块绑定：管理范围内组数量大时，单条语句的绑定参数会超过 D1 上限
+  for (const chunk of isSuperAdmin ? [[]] : chunkArray(scopeIdsSafe)) {
+    const scopeFilter = chunk.length > 0 ? ` AND pg.id IN (${chunk.map(() => '?').join(',')})` : '';
+    const rows = await c.env.DB.prepare(
+      `SELECT pg.id, pg.name, pg.parent_id, ugr.role as group_role, ugr.created_at as joined_at
+       FROM user_group_relations ugr
+       JOIN project_groups pg ON ugr.group_id = pg.id
+       WHERE ugr.user_id = ?${scopeFilter}
+       ORDER BY pg.id ASC`
+    ).bind(userId, ...chunk).all<GroupRowOfMember>();
+    groups.results.push(...rows.results);
+  }
+  groups.results.sort((a, b) => a.id - b.id);
 
   // 组路径
   const allGroups = await c.env.DB.prepare('SELECT id, name, parent_id FROM project_groups').all<{
@@ -865,24 +935,51 @@ groups.get('/:id/members/:userId/overview', async (c) => {
     return parent ? `${parent} / ${row.name}` : row.name;
   };
 
-  const summary = await c.env.DB.prepare(
-    `SELECT COUNT(*) as total,
-      SUM(CASE WHEN sl.status = 'active' THEN 1 ELSE 0 END) as active,
-      SUM(sl.click_count) as clicks
-     FROM short_links sl
-     JOIN project_groups pg ON sl.group_id = pg.id
-     WHERE sl.created_by = ?${scopeFilter}`
-  ).bind(userId, ...scopeParams).first<{ total: number; active: number; clicks: number }>();
+  type LinkRowOfMember = {
+    id: number;
+    short_code: string;
+    target_url: string;
+    name: string;
+    status: string;
+    click_count: number;
+    created_at: number;
+    group_id: number;
+    domain_name: string | null;
+    group_name: string;
+  };
+  let summaryTotal = 0;
+  let summaryActive = 0;
+  let summaryClicks = 0;
+  let linkRows: LinkRowOfMember[] = [];
 
-  const links = await c.env.DB.prepare(
-    `SELECT sl.id, sl.short_code, sl.target_url, sl.name, sl.status, sl.click_count, sl.created_at,
-      sl.group_id, d.domain as domain_name, pg.name as group_name
-     FROM short_links sl
-     JOIN project_groups pg ON sl.group_id = pg.id
-     LEFT JOIN domains d ON sl.domain_id = d.id
-     WHERE sl.created_by = ?${scopeFilter}
-     ORDER BY sl.created_at DESC LIMIT 10`
-  ).bind(userId, ...scopeParams).all();
+  // 与上面的组列表一致按块查询，避免大范围下绑定参数超限
+  for (const chunk of isSuperAdmin ? [[]] : chunkArray(scopeIdsSafe)) {
+    const scopeFilter = chunk.length > 0 ? ` AND pg.id IN (${chunk.map(() => '?').join(',')})` : '';
+
+    const summary = await c.env.DB.prepare(
+      `SELECT COUNT(*) as total,
+        SUM(CASE WHEN sl.status = 'active' THEN 1 ELSE 0 END) as active,
+        SUM(sl.click_count) as clicks
+       FROM short_links sl
+       JOIN project_groups pg ON sl.group_id = pg.id
+       WHERE sl.created_by = ?${scopeFilter}`
+    ).bind(userId, ...chunk).first<{ total: number; active: number; clicks: number }>();
+    summaryTotal += summary?.total || 0;
+    summaryActive += summary?.active || 0;
+    summaryClicks += summary?.clicks || 0;
+
+    const links = await c.env.DB.prepare(
+      `SELECT sl.id, sl.short_code, sl.target_url, sl.name, sl.status, sl.click_count, sl.created_at,
+        sl.group_id, d.domain as domain_name, pg.name as group_name
+       FROM short_links sl
+       JOIN project_groups pg ON sl.group_id = pg.id
+       LEFT JOIN domains d ON sl.domain_id = d.id
+       WHERE sl.created_by = ?${scopeFilter}
+       ORDER BY sl.created_at DESC LIMIT 10`
+    ).bind(userId, ...chunk).all<LinkRowOfMember>();
+    linkRows.push(...links.results);
+  }
+  linkRows = linkRows.sort((a, b) => b.created_at - a.created_at).slice(0, 10);
 
   // 最后登录 IP 的归属地（取该用户该 IP 最近一条带归属地的审计记录）
   const lastLoginIp = (member as unknown as { last_login_ip?: string | null }).last_login_ip;
@@ -905,11 +1002,11 @@ groups.get('/:id/members/:userId/overview', async (c) => {
     user: { ...(member as Record<string, unknown>), last_login_location: lastLoginLocation },
     groups: groups.results.map((row) => ({ ...row, path: pathOf(row.id) || row.name })),
     link_summary: {
-      total: summary?.total || 0,
-      active: summary?.active || 0,
-      clicks: summary?.clicks || 0,
+      total: summaryTotal,
+      active: summaryActive,
+      clicks: summaryClicks,
     },
-    links: links.results,
+    links: linkRows,
     scope_group_ids: scopeIds,
   });
 });
@@ -940,8 +1037,8 @@ groups.put('/:id/members/:userId/permissions', async (c) => {
   const incoming = body.permissions || {};
 
   const target = await c.env.DB.prepare(
-    'SELECT role FROM user_group_relations WHERE user_id = ? AND group_id = ?'
-  ).bind(userId, groupId).first<{ role: string }>();
+    'SELECT role, permissions FROM user_group_relations WHERE user_id = ? AND group_id = ?'
+  ).bind(userId, groupId).first<{ role: string; permissions: string | null }>();
   if (!target) {
     return jsonResponse({ error: '该用户不在项目组中' }, 404);
   }
@@ -953,9 +1050,32 @@ groups.put('/:id/members/:userId/permissions', async (c) => {
     }
   }
 
-  const overrides: Record<string, boolean> = {};
+  // 逐键比对操作者在本组的有效权限：不能授出自己没有的权限，
+  // 否则被上级收紧某项权限的管理员只要给他人（或代理账号）开同一项权限，
+  // 就能绕过收紧（例如让代理去审核自己创建的短链）。
+  const operatorPerms = isSuperAdmin
+    ? buildPermissionMap(GROUP_PERMISSION_KEYS, GROUP_PERMISSION_KEYS, {})
+    : await getGroupPermissions(c.env.DB, currentUser.user_id, groupId);
+
+  const requested: Record<string, boolean> = {};
+  const deniedKeys: string[] = [];
   for (const key of GROUP_PERMISSION_KEYS) {
-    if (incoming[key] !== undefined) overrides[key] = incoming[key] === true;
+    if (incoming[key] === undefined) continue;
+    const value = incoming[key] === true;
+    if (value && operatorPerms[key] !== true) deniedKeys.push(key);
+    requested[key] = value;
+  }
+  if (deniedKeys.length > 0) {
+    return jsonResponse(
+      { error: `不能授予自己没有的权限：${deniedKeys.join('、')}`, keys: deniedKeys },
+      403,
+    );
+  }
+
+  // 在既有覆盖项上合并：只提交部分键时不再静默清空其它已配置的开关
+  const overrides: Record<string, boolean> = parsePermissionJson(target.permissions);
+  for (const key of GROUP_PERMISSION_KEYS) {
+    if (requested[key] !== undefined) overrides[key] = requested[key];
   }
 
   await c.env.DB.prepare(

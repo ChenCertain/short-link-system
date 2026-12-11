@@ -12,7 +12,7 @@ import {
   normalizeHost,
 } from '../utils';
 import { authMiddleware, requireRole, logAudit } from '../middleware';
-import { invalidateLinkCache } from '../cache';
+import { invalidateLinkCache, setLinkTombstone, clearLinkTombstone } from '../cache';
 import {
   getManagedGroupIds,
   getVisibleGroupIds,
@@ -25,16 +25,23 @@ import {
   getSuperAdminEmails,
   hasGroupPermission,
   filterGroupsWithPermission,
+  getGroupPermissionsForGroups,
 } from '../permissions';
 
 const links = new Hono<{ Bindings: Env; Variables: { user: JWTPayload } }>();
 
-// 返回给前端的短链字段：显式列出，避免 SELECT * 把 password 哈希带到接口响应里
-const LINK_PUBLIC_COLUMNS = `sl.id, sl.short_code, sl.target_url, sl.name, sl.custom_alias, sl.status,
+// 返回给前端的短链字段：显式列出，避免 SELECT * 把 password 哈希带到接口响应里。
+// status 采用「惰性过期」派生：读取时按 expires_at 计算，不再为了标记过期而执行
+// 一次全表 UPDATE（列表接口因此没有写放大，也不会被刷成写放大入口）。
+function linkPublicColumns(now: number): string {
+  return `sl.id, sl.short_code, sl.target_url, sl.name, sl.custom_alias,
+  CASE WHEN sl.status = 'active' AND sl.expires_at IS NOT NULL AND sl.expires_at < ${now}
+       THEN 'expired' ELSE sl.status END AS status,
   sl.redirect_type, sl.created_by, sl.group_id, sl.domain_id, sl.expires_at, sl.click_count,
   sl.review_status, sl.review_note, sl.reviewed_by, sl.reviewed_at, sl.review_group_id,
   sl.created_at, sl.updated_at,
   CASE WHEN sl.password IS NOT NULL AND sl.password <> '' THEN 1 ELSE 0 END AS has_password`;
+}
 
 /** 读取系统设置中的默认跳转类型（缺失或非法时回退 302） */
 async function getDefaultRedirectType(db: D1Database): Promise<number> {
@@ -65,7 +72,10 @@ function getSiteOrigin(env: Env, request: Request): string {
 // ========== 获取短链列表 ==========
 links.get('/', authMiddleware, async (c) => {
   const currentUser = c.get('user');
-  const page = parseIntClamped(c.req.query('page'), 1, 1, 1_000_000);
+  const nowSec = Math.floor(Date.now() / 1000);
+  // page 上限收敛到 1000：原先允许 1_000_000 页，OFFSET 可达千万级，
+  // 单次请求就能让 D1 扫描并丢弃大量行（免鉴权刷请求的放大面）。
+  const page = parseIntClamped(c.req.query('page'), 1, 1, 1_000);
   const pageSize = parseIntClamped(c.req.query('pageSize'), 20, 1, 100);
   const search = c.req.query('search') || '';
   const status = c.req.query('status') || '';
@@ -82,7 +92,7 @@ links.get('/', authMiddleware, async (c) => {
     LEFT JOIN project_groups pg ON sl.group_id = pg.id
   `;
   let query = `
-    SELECT ${LINK_PUBLIC_COLUMNS}, d.domain as domain_name, u.name as creator_name, u.email as creator_email,
+    SELECT ${linkPublicColumns(nowSec)}, d.domain as domain_name, u.name as creator_name, u.email as creator_email,
       pg.name as group_name
     ${fromClause}
   `;
@@ -125,8 +135,20 @@ links.get('/', authMiddleware, async (c) => {
   }
 
   if (status) {
-    conditions.push('sl.status = ?');
-    params.push(status);
+    // 惰性过期口径：库里仍是 active 但 expires_at 已过的行，对外算 expired。
+    // 过滤条件必须与 linkPublicColumns() 的派生口径保持一致，否则筛选会漏行。
+    if (status === 'expired') {
+      conditions.push(
+        "(sl.status = 'expired' OR (sl.status = 'active' AND sl.expires_at IS NOT NULL AND sl.expires_at < ?))",
+      );
+      params.push(nowSec);
+    } else if (status === 'active') {
+      conditions.push("(sl.status = 'active' AND (sl.expires_at IS NULL OR sl.expires_at >= ?))");
+      params.push(nowSec);
+    } else {
+      conditions.push('sl.status = ?');
+      params.push(status);
+    }
   }
 
   if (groupId) {
@@ -162,11 +184,8 @@ links.get('/', authMiddleware, async (c) => {
     }
   }
 
-  // 自动标记过期
-  await c.env.DB.prepare(
-    "UPDATE short_links SET status = 'expired' WHERE expires_at IS NOT NULL AND expires_at < ? AND status = 'active'"
-  ).bind(Math.floor(Date.now() / 1000)).run();
-
+  // 过期状态不再在这里批量落库（原先每个列表请求都执行一次全表 UPDATE，
+  // 属免鉴权之外的写放大面）；改为读取时派生 + 跳转时惰性落库（见 redirect.ts）。
   const whereClause = conditions.length > 0 ? ' WHERE ' + conditions.join(' AND ') : '';
   query += whereClause + ' ORDER BY sl.created_at DESC LIMIT ? OFFSET ?';
   countQuery += whereClause;
@@ -174,13 +193,50 @@ links.get('/', authMiddleware, async (c) => {
   const list = await c.env.DB.prepare(query).bind(...params, pageSize, offset).all();
   const countResult = await c.env.DB.prepare(countQuery).bind(...params).first<{ total: number }>();
 
-  // 标记当前用户是否有权修改/删除该短链，前端据此决定操作按钮是否展示
+  // 列表里每条短链的编辑 / 删除按钮必须与 PUT /:id、DELETE /:id 的真实校验同口径，
+  // 否则会出现「按钮可见但点下去 403」（或反过来该操作的按钮不显示）。
+  // 组内权限按行逐条 hasGroupPermission() 调用会退化为「行数 × 祖链层数」次串行查询，
+  // 这里对本页出现的组做一次批量解析（语义与 getGroupPermissions 一致）。
+  const listGroupIds = [
+    ...new Set(
+      list.results
+        .map((row) => (row as { group_id: number | null }).group_id)
+        .filter((id): id is number => typeof id === 'number' && id > 0),
+    ),
+  ];
+  const groupPerms: Record<number, Record<string, boolean>> =
+    isSuperAdmin || listGroupIds.length === 0
+      ? {}
+      : await getGroupPermissionsForGroups(c.env.DB, currentUser.user_id, listGroupIds);
+
+  // 与 canManageLink() 完全同口径：个人短链仅创建者；组内短链看 own/any 两档权限
+  const canByPermission = (
+    item: { created_by: number; group_id: number | null },
+    kind: 'update' | 'delete',
+  ): boolean => {
+    if (isSuperAdmin) return true;
+    const own = item.created_by === currentUser.user_id;
+    if (item.group_id === null) return own;
+    const perms = groupPerms[item.group_id] || {};
+    const ownKey = kind === 'update' ? 'link.update.own' : 'link.delete.own';
+    const anyKey = kind === 'update' ? 'link.update.any' : 'link.delete.any';
+    if (own && perms[ownKey] === true) return true;
+    return perms[anyKey] === true;
+  };
+
+  // 标记当前用户是否有权修改/删除该短链，前端据此决定操作按钮是否展示。
+  // can_manage 保留为粗粒度标记（创建者 / 组管理员 / 超管），兼容旧调用方。
   const rows = list.results.map((row) => {
     const item = row as { created_by: number; group_id: number | null };
     const canManage = isSuperAdmin
       || item.created_by === currentUser.user_id
       || (item.group_id !== null && managedIds.includes(item.group_id));
-    return { ...row, can_manage: canManage };
+    return {
+      ...row,
+      can_manage: canManage,
+      can_edit: canByPermission(item, 'update'),
+      can_delete: canByPermission(item, 'delete'),
+    };
   });
 
   return jsonResponse({
@@ -260,7 +316,7 @@ links.get('/pending-reviews', authMiddleware, async (c) => {
   const currentUser = c.get('user');
 
   let sql = `
-    SELECT ${LINK_PUBLIC_COLUMNS}, d.domain as domain_name, u.name as creator_name, u.email as creator_email,
+    SELECT ${linkPublicColumns(Math.floor(Date.now() / 1000))}, d.domain as domain_name, u.name as creator_name, u.email as creator_email,
       pg.name as group_name, rg.name as review_group_name
     FROM short_links sl
     LEFT JOIN domains d ON sl.domain_id = d.id
@@ -351,8 +407,15 @@ links.post('/:id/review', authMiddleware, async (c) => {
 
   await logAudit(c.env.DB, currentUser.user_id, approved ? 'approve_link' : 'reject_link', c.req.raw, 'link', linkId, JSON.stringify({ note }));
 
-  // 审核结果立即生效，清除跳转缓存
+  // 审核结果立即生效：清跳转缓存 + 写/清下线墓碑。
+  // 驳回时写墓碑，边缘即使还缓存着"已通过"的旧行也不会再 302；
+  // 通过时清墓碑，避免此前被驳回留下的墓碑把刚通过的短链挡住。
   c.executionCtx.waitUntil(invalidateLinkCache(c.env, link.short_code));
+  c.executionCtx.waitUntil(
+    approved
+      ? clearLinkTombstone(c.env, link.short_code, link.domain_id)
+      : setLinkTombstone(c.env, link.short_code, link.domain_id, 'rejected', note)
+  );
 
   // 邮件通知创建者
   const creator = await c.env.DB.prepare('SELECT email FROM users WHERE id = ?')
@@ -623,6 +686,11 @@ links.post('/', authMiddleware, async (c) => {
   const domain = body.domain_id
     ? await c.env.DB.prepare('SELECT domain FROM domains WHERE id = ?').bind(body.domain_id).first<{ domain: string }>()
     : null;
+
+  // 新建的短链可能复用了刚被删除/驳回的别名：清掉同 key 的下线墓碑，
+  // 否则新短链会在墓碑 TTL（120s）内被误判成已下线。
+  c.executionCtx.waitUntil(clearLinkTombstone(c.env, shortCode, body.domain_id ?? null));
+
   const fullUrl = domain ? `https://${domain.domain}/${shortCode}` : `/${shortCode}`;
 
   return jsonResponse({
@@ -641,7 +709,7 @@ links.get('/:id', authMiddleware, async (c) => {
   const currentUser = c.get('user');
 
   const link = await c.env.DB.prepare(
-    `SELECT ${LINK_PUBLIC_COLUMNS}, d.domain as domain_name, u.name as creator_name, u.email as creator_email,
+    `SELECT ${linkPublicColumns(Math.floor(Date.now() / 1000))}, d.domain as domain_name, u.name as creator_name, u.email as creator_email,
       pg.name as group_name
      FROM short_links sl
      LEFT JOIN domains d ON sl.domain_id = d.id
@@ -723,6 +791,9 @@ links.put('/:id', authMiddleware, async (c) => {
     group_id: number | null;
     domain_id: number | null;
     short_code: string;
+    target_url: string;
+    status: string;
+    expires_at: number | null;
     review_status: string;
     review_group_id: number | null;
   }>();
@@ -740,8 +811,10 @@ links.put('/:id', authMiddleware, async (c) => {
   const targetGroupId = body.group_id !== undefined ? body.group_id ?? null : link.group_id;
   const groupChanged = targetGroupId !== link.group_id;
 
+  // 目标域名覆盖：undefined = 本次不改动；null = 明确置空
+  let domainOverride: number | null | undefined;
+
   // 变更所属项目组时校验成员身份，并确保域名仍属于新项目组的可用域名
-  let domainOverride: number | null = null;
   if (groupChanged && targetGroupId !== null) {
     if (currentUser.role !== 'super_admin'
       && !await isGroupMember(c.env.DB, currentUser.user_id, targetGroupId)
@@ -767,10 +840,24 @@ links.put('/:id', authMiddleware, async (c) => {
     if (!available.results.some((d) => d.id === link.domain_id)) {
       domainOverride = available.results[0].id;
     }
+  } else if (groupChanged && targetGroupId === null) {
+    // 移出项目组：不再是组短链，必须同时释放组域名。
+    // 否则会出现「个人短链继续占用项目组域名」——已脱离该组的管理与统计口径，
+    // 却仍在别人的域名下投放。
+    if (link.domain_id !== null) domainOverride = null;
   }
 
-  // 目标域名（用于别名唯一性与域名权限校验）
-  const targetDomainId = body.domain_id !== undefined ? body.domain_id ?? null : (domainOverride ?? link.domain_id);
+  // 显式清空域名（domain_id = null）会把短链落到「无域名桶」，
+  // 而该桶在任何未登记 Host 上都能解析，等于绕过域名归属校验。
+  // 因此只允许超级管理员显式清空；普通用户只能改成自己有权使用的域名。
+  if (body.domain_id === null && currentUser.role !== 'super_admin') {
+    return jsonResponse({ error: '无权清空短链域名，请改为选择有权使用的域名' }, 403);
+  }
+
+  // 目标域名（用于别名唯一性、域名权限校验与跳转域名变更判定）
+  const targetDomainId = body.domain_id !== undefined
+    ? body.domain_id ?? null
+    : (domainOverride !== undefined ? domainOverride : link.domain_id);
 
   // 修改域名：必须可用，且只允许选择有权限的域名
   if (body.domain_id !== undefined && body.domain_id !== null) {
@@ -828,6 +915,8 @@ links.put('/:id', authMiddleware, async (c) => {
     }
   }
 
+  const nowSec = Math.floor(Date.now() / 1000);
+  let targetUrlChanged = false;
   if (body.target_url !== undefined) {
     if (typeof body.target_url !== 'string' || !body.target_url.trim()) {
       return jsonResponse({ error: '请填写目标链接' }, 400);
@@ -836,27 +925,55 @@ links.put('/:id', authMiddleware, async (c) => {
     if (!isSafeHttpUrl(targetUrl)) {
       return jsonResponse({ error: '目标链接格式不正确，仅支持 http:// 或 https://' }, 400);
     }
-    updates.push('target_url = ?'); params.push(targetUrl);
+    targetUrlChanged = targetUrl !== link.target_url;
+    if (targetUrlChanged) {
+      updates.push('target_url = ?');
+      params.push(targetUrl);
+    }
   }
   if (body.name !== undefined) { updates.push('name = ?'); params.push(body.name); }
-  if (body.status !== undefined) { updates.push('status = ?'); params.push(body.status); }
   if (body.redirect_type !== undefined) {
     updates.push('redirect_type = ?');
     params.push(body.redirect_type === 301 ? 301 : 302);
   }
-  if (body.expires_at !== undefined) {
+
+    // 状态与有效期一起处理：过期短链必须能恢复，且不能出现 status 被重复赋值。
+  // 有效期的最终值（本次提交的或库里的）决定"能不能重新启用"。
+  // 注意「过期」有两种落库形态：status 已被刷成 expired，或 status 仍是 active 但
+  // expires_at 已过（惰性过期，靠读取时派生）。两者都必须能恢复。
+  const expiredNow = link.status === 'expired'
+    || (link.status === 'active' && link.expires_at !== null && link.expires_at < nowSec);
+  let nextExpiresAt = body.expires_at !== undefined ? (body.expires_at ?? null) : link.expires_at;
+  let nextStatus: 'active' | 'disabled' | null = body.status ?? null;
+
+  if (expiredNow) {
+    const expiresInFuture = nextExpiresAt === null || nextExpiresAt > nowSec;
+    if (nextStatus === 'active' && !expiresInFuture) {
+      // 编辑弹窗没有有效期字段，用户只能点「启用」。此时"启用"的唯一合理语义是
+      // 取消过期——清掉已经过去的有效期，否则启用后跳转侧仍按过期拦成 410。
+      nextExpiresAt = null;
+    } else if (nextStatus === null && body.expires_at !== undefined && expiresInFuture) {
+      // 只把有效期改到未来（或清空）也应视为恢复启用
+      nextStatus = 'active';
+    }
+  }
+  if (nextStatus !== null) {
+    updates.push('status = ?');
+    params.push(nextStatus);
+  }
+  if (body.expires_at !== undefined || nextExpiresAt !== link.expires_at) {
     updates.push('expires_at = ?');
-    params.push(body.expires_at ?? null);
+    params.push(nextExpiresAt);
   }
   if (body.group_id !== undefined) {
     updates.push('group_id = ?');
     params.push(targetGroupId);
   }
-  // 域名：显式指定优先，其次跟随项目组自动切换
+  // 域名：显式指定优先，其次跟随项目组自动切换 / 移出项目组时释放
   if (body.domain_id !== undefined) {
     updates.push('domain_id = ?');
     params.push(body.domain_id ?? null);
-  } else if (domainOverride !== null) {
+  } else if (domainOverride !== undefined) {
     updates.push('domain_id = ?');
     params.push(domainOverride);
   }
@@ -873,27 +990,44 @@ links.put('/:id', authMiddleware, async (c) => {
     return jsonResponse({ error: '没有需要更新的字段' }, 400);
   }
 
-  // 被驳回的短链：用户修改后自动重新提交审核
-  let resubmitReviewGroupId: number | null = null;
-  const resubmit = link.review_status === 'rejected';
-  if (resubmit) {
-    const owner = await c.env.DB.prepare('SELECT review_by FROM users WHERE id = ?')
-      .bind(link.created_by)
-      .first<{ review_by: string }>();
-    resubmitReviewGroupId = owner?.review_by === 'super_admin'
-      ? null
-      : await resolveReviewGroupId(
-          c.env.DB,
-          targetGroupId,
-          owner?.review_by === 'parent' ? 'parent' : 'auto',
-        );
+  // ===== 审核状态机 =====
+  // 1) rejected：用户修改后自动重新提交（既有行为）
+  // 2) approved 且本次改了「投放内容」（目标地址 / 短码 / 域名）且该创建者受审核策略约束：
+  //    必须回到 pending，否则「先过一个无害地址、过审后再改成钓鱼地址」可整条绕过审核门禁。
+  // 3) pending 且换了项目组：审核归属组要跟着重算，
+  //    否则 A 组审核人批的其实是已经投放到 B 组域名上的短链。
+  const owner = await c.env.DB.prepare('SELECT require_review, review_by FROM users WHERE id = ?')
+    .bind(link.created_by)
+    .first<{ require_review: number; review_by: string }>();
+  const reviewMode: 'auto' | 'parent' = owner?.review_by === 'parent' ? 'parent' : 'auto';
+  const wantsReview = !!owner?.require_review;
+  const contentChanged = targetUrlChanged
+    || targetAlias !== link.short_code
+    || targetDomainId !== link.domain_id;
+
+  let transition: 'none' | 'resubmit' | 'recheck' = 'none';
+  if (link.review_status === 'rejected') {
+    transition = 'resubmit';
+  } else if (link.review_status === 'approved' && contentChanged && wantsReview) {
+    transition = 'recheck';
+  }
+  const reviewGroupNeedsUpdate =
+    transition !== 'none' || (link.review_status === 'pending' && groupChanged);
+
+  let nextReviewGroupId: number | null = link.review_group_id;
+  if (transition !== 'none') {
     updates.push("review_status = 'pending'", 'review_note = NULL', 'reviewed_by = NULL', 'reviewed_at = NULL');
+  }
+  if (reviewGroupNeedsUpdate) {
+    nextReviewGroupId = owner?.review_by === 'super_admin'
+      ? null
+      : await resolveReviewGroupId(c.env.DB, targetGroupId, reviewMode);
     updates.push('review_group_id = ?');
-    params.push(resubmitReviewGroupId);
+    params.push(nextReviewGroupId);
   }
 
   updates.push('updated_at = ?');
-  params.push(Math.floor(Date.now() / 1000), linkId);
+  params.push(nowSec, linkId);
 
   try {
     await c.env.DB.prepare(`UPDATE short_links SET ${updates.join(', ')} WHERE id = ?`).bind(...params).run();
@@ -905,17 +1039,17 @@ links.put('/:id', authMiddleware, async (c) => {
   await logAudit(
     c.env.DB,
     currentUser.user_id,
-    resubmit ? 'resubmit_link' : 'update_link',
+    transition !== 'none' ? 'resubmit_link' : 'update_link',
     c.req.raw,
     'link',
     linkId,
     JSON.stringify(body)
   );
 
-  // 重新提交审核时再次通知审核人
-  if (resubmit) {
-    const recipients = resubmitReviewGroupId
-      ? await getGroupReviewerEmails(c.env.DB, resubmitReviewGroupId)
+  // 重新提交 / 触发重审时再次通知审核人
+  if (transition !== 'none') {
+    const recipients = nextReviewGroupId
+      ? await getGroupReviewerEmails(c.env.DB, nextReviewGroupId)
       : await getSuperAdminEmails(c.env.DB);
 
     if (recipients.length > 0) {
@@ -954,7 +1088,34 @@ links.put('/:id', authMiddleware, async (c) => {
   // 短码或配置变更后立即失效跳转缓存（新旧短码都清）
   c.executionCtx.waitUntil(invalidateLinkCache(c.env, link.short_code, body.short_code));
 
-  return jsonResponse({ success: true, review_status: resubmit ? 'pending' : link.review_status });
+  // 下线墓碑：本次改完后如果短链处于「不可访问」状态，就写墓碑，让边缘立刻停止 302；
+  // 改回可访问状态（重新启用 / 重新过审）则清墓碑。
+  // 新旧 (短码, 域名) 两个 key 都要处理：改短码或换域名后，旧 key 上的缓存同样可能残留。
+  const finalStatus = nextStatus ?? link.status;
+  const finalReviewStatus = transition !== 'none' ? 'pending' : link.review_status;
+  const tombstoneState: 'cleared' | 'pending' | 'rejected' | 'disabled' =
+    finalReviewStatus === 'pending' ? 'pending'
+      : finalReviewStatus === 'rejected' ? 'rejected'
+        : finalStatus === 'disabled' ? 'disabled'
+          : 'cleared';
+  const tombstoneTargets = new Map<string, { code: string; domainId: number | null }>();
+  for (const target of [
+    { code: link.short_code, domainId: link.domain_id },
+    { code: targetAlias, domainId: targetDomainId },
+  ]) {
+    tombstoneTargets.set(`${target.code}:${target.domainId ?? 'null'}`, target);
+  }
+  c.executionCtx.waitUntil(
+    Promise.all(
+      [...tombstoneTargets.values()].map((target) =>
+        tombstoneState === 'cleared'
+          ? clearLinkTombstone(c.env, target.code, target.domainId)
+          : setLinkTombstone(c.env, target.code, target.domainId, tombstoneState)
+      )
+    )
+  );
+
+  return jsonResponse({ success: true, review_status: transition !== 'none' ? 'pending' : link.review_status });
 });
 
 // ========== 删除短链 ==========
@@ -963,7 +1124,7 @@ links.delete('/:id', authMiddleware, async (c) => {
   if (!Number.isFinite(linkId)) return jsonResponse({ error: '无效的短链 ID' }, 400);
   const currentUser = c.get('user');
 
-  const link = await c.env.DB.prepare('SELECT * FROM short_links WHERE id = ?').bind(linkId).first<{ id: number; created_by: number; group_id: number | null; short_code: string }>();
+  const link = await c.env.DB.prepare('SELECT * FROM short_links WHERE id = ?').bind(linkId).first<{ id: number; created_by: number; group_id: number | null; domain_id: number | null; short_code: string }>();
   if (!link) {
     return jsonResponse({ error: '短链不存在' }, 404);
   }
@@ -974,8 +1135,10 @@ links.delete('/:id', authMiddleware, async (c) => {
 
   await c.env.DB.prepare('DELETE FROM short_links WHERE id = ?').bind(linkId).run();
 
-  // 删除后立即释放别名缓存
+  // 删除后立即释放别名缓存，并写「已删除」墓碑：
+  // 行已经不在 D1 里了，但边缘缓存的旧行还会被读到，墓碑让这次读取直接给 404。
   c.executionCtx.waitUntil(invalidateLinkCache(c.env, link.short_code));
+  c.executionCtx.waitUntil(setLinkTombstone(c.env, link.short_code, link.domain_id, 'deleted'));
 
   await logAudit(c.env.DB, currentUser.user_id, 'delete_link', c.req.raw, 'link', linkId);
 
@@ -984,6 +1147,23 @@ links.delete('/:id', authMiddleware, async (c) => {
 
 
 // ========== 批量导入（管理员） ==========
+// 分批处理思路：先用「批内去重 + 一次分片查询」把所有候选短码的占用情况查清，
+// 再按 25 条一组 DB.batch 落库，最后按原始顺序逐条返回结果。
+// 原先每条都要 1~2 次串行查询（冲突时最多 11 次），500 条就能打出数千次 D1 往返，
+// 一旦撞上 Worker 子请求上限，用户看到 500 而已经写入的数据又没法回滚。
+const BATCH_IMPORT_MAX = 500;
+const BATCH_IMPORT_CHUNK = 25;
+const BATCH_IMPORT_CHECK_CHUNK = 50;
+
+type BatchImportResult = { success: boolean; short_code?: string; error?: string; target_url: string };
+type BatchImportCandidate = {
+  index: number;
+  shortCode: string;
+  alias: string | null;
+  targetUrl: string;
+  name: string;
+};
+
 links.post('/batch-import', authMiddleware, requireRole('super_admin'), async (c) => {
   const currentUser = c.get('user');
   const body = await c.req.json<{ links: { target_url: string; name?: string; custom_alias?: string }[] }>();
@@ -991,8 +1171,8 @@ links.post('/batch-import', authMiddleware, requireRole('super_admin'), async (c
   if (!body.links || !Array.isArray(body.links) || body.links.length === 0) {
     return jsonResponse({ error: '没有要导入的短链' }, 400);
   }
-  if (body.links.length > 500) {
-    return jsonResponse({ error: '单次最多导入 500 条短链' }, 400);
+  if (body.links.length > BATCH_IMPORT_MAX) {
+    return jsonResponse({ error: `单次最多导入 ${BATCH_IMPORT_MAX} 条短链` }, 400);
   }
 
   // 获取默认域名与默认跳转类型
@@ -1000,77 +1180,169 @@ links.post('/batch-import', authMiddleware, requireRole('super_admin'), async (c
     "SELECT id FROM domains WHERE is_default_short_link = 1 AND type IN ('short_link', 'both') AND status = 'active' LIMIT 1"
   ).first<{ id: number }>();
   const defaultRedirectType = await getDefaultRedirectType(c.env.DB);
+  const domainId = defaultDomain?.id || null;
 
-  const results: { success: boolean; short_code?: string; error?: string; target_url: string }[] = [];
+  const results: (BatchImportResult | null)[] = new Array(body.links.length).fill(null);
+  const candidates: BatchImportCandidate[] = [];
 
-  for (const item of body.links) {
+  // 第一步：逐条做格式校验，不合法的直接落结果，合法的进候选队列
+  body.links.forEach((item, index) => {
     if (!item || typeof item !== 'object') {
-      results.push({ success: false, error: '数据格式错误', target_url: '' });
-      continue;
+      results[index] = { success: false, error: '数据格式错误', target_url: '' };
+      return;
     }
-    const targetUrl = typeof item?.target_url === 'string' ? item.target_url.trim() : '';
+    const targetUrl = typeof item.target_url === 'string' ? item.target_url.trim() : '';
     if (!targetUrl || !isSafeHttpUrl(targetUrl)) {
-      results.push({ success: false, error: 'URL格式错误，仅支持 http:// 或 https://', target_url: targetUrl });
-      continue;
+      results[index] = { success: false, error: 'URL格式错误，仅支持 http:// 或 https://', target_url: targetUrl };
+      return;
     }
     if (item.name !== undefined && typeof item.name !== 'string') {
-      results.push({ success: false, error: '名称格式不正确', target_url: targetUrl });
-      continue;
+      results[index] = { success: false, error: '名称格式不正确', target_url: targetUrl };
+      return;
     }
     if (item.custom_alias !== undefined && typeof item.custom_alias !== 'string') {
-      results.push({ success: false, error: '别名格式不正确', target_url: targetUrl });
-      continue;
+      results[index] = { success: false, error: '别名格式不正确', target_url: targetUrl };
+      return;
     }
-
     const aliasInput = item.custom_alias?.trim();
     if (aliasInput) {
       const aliasError = validateAlias(aliasInput);
       if (aliasError) {
-        results.push({ success: false, error: aliasError, target_url: targetUrl });
-        continue;
+        results[index] = { success: false, error: aliasError, target_url: targetUrl };
+        return;
       }
     }
+    candidates.push({
+      index,
+      shortCode: aliasInput || '',
+      alias: aliasInput || null,
+      targetUrl,
+      name: item.name || '',
+    });
+  });
 
-    let shortCode = aliasInput || generateShortCode(6);
-    let conflict = await findAliasConflict(c.env.DB, shortCode, defaultDomain?.id || null);
-    for (let attempt = 0; attempt < 10 && conflict && !aliasInput; attempt++) {
-      shortCode = generateShortCode(6);
-      conflict = await findAliasConflict(c.env.DB, shortCode, defaultDomain?.id || null);
-    }
-    if (conflict) {
-      results.push({
-        success: false,
-        error: aliasInput ? '别名已存在' : '短码生成冲突，请重试',
-        target_url: targetUrl,
-      });
+  // 第二步：批内去重（自定义别名重复直接报错；随机码先在内存里避开彼此）
+  const usedCodes = new Set<string>();
+  for (const candidate of candidates) {
+    if (candidate.alias) {
+      if (usedCodes.has(candidate.alias)) {
+        results[candidate.index] = { success: false, error: '本次导入中存在重复别名', target_url: candidate.targetUrl };
+        continue;
+      }
+      usedCodes.add(candidate.alias);
       continue;
     }
+    let code = generateShortCode(6);
+    for (let attempt = 0; attempt < 20 && usedCodes.has(code); attempt++) {
+      code = generateShortCode(6);
+    }
+    if (usedCodes.has(code)) {
+      results[candidate.index] = { success: false, error: '短码生成冲突，请重试', target_url: candidate.targetUrl };
+      continue;
+    }
+    candidate.shortCode = code;
+    usedCodes.add(code);
+  }
 
+  // 第三步：分片查询库内已占用的短码（每片 50 个占位符，避免参数过多）
+  const occupied = new Set<string>();
+  const codesToCheck = [...usedCodes];
+  for (let i = 0; i < codesToCheck.length; i += BATCH_IMPORT_CHECK_CHUNK) {
+    const slice = codesToCheck.slice(i, i + BATCH_IMPORT_CHECK_CHUNK);
+    const rows = await c.env.DB.prepare(
+      `SELECT short_code FROM short_links
+       WHERE COALESCE(domain_id, 0) = COALESCE(?, 0)
+         AND short_code IN (${slice.map(() => '?').join(',')})`
+    )
+      .bind(domainId, ...slice)
+      .all<{ short_code: string }>();
+    for (const row of rows.results) occupied.add(row.short_code);
+  }
+
+  // 第四步：随机码撞库时换码重试，自定义别名撞库直接报错
+  const ready: BatchImportCandidate[] = [];
+  for (const candidate of candidates) {
+    if (results[candidate.index]) continue;
+    if (!occupied.has(candidate.shortCode)) {
+      ready.push(candidate);
+      continue;
+    }
+    if (candidate.alias) {
+      results[candidate.index] = { success: false, error: '别名已存在', target_url: candidate.targetUrl };
+      continue;
+    }
+    let code = candidate.shortCode;
+    for (let attempt = 0; attempt < 5 && occupied.has(code); attempt++) {
+      code = generateShortCode(6);
+    }
+    if (occupied.has(code)) {
+      results[candidate.index] = { success: false, error: '短码生成冲突，请重试', target_url: candidate.targetUrl };
+      continue;
+    }
+    candidate.shortCode = code;
+    occupied.add(code);
+    ready.push(candidate);
+  }
+
+  // 第五步：分批落库；某批失败（并发抢占别名）时退化为逐条写入，保证逐条结果准确
+  const insertSql = `INSERT INTO short_links (short_code, target_url, name, custom_alias, status, redirect_type, created_by, domain_id)
+     VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`;
+  const insertOne = (candidate: BatchImportCandidate) =>
+    c.env.DB.prepare(insertSql).bind(
+      candidate.shortCode,
+      candidate.targetUrl,
+      candidate.name,
+      candidate.alias,
+      defaultRedirectType,
+      currentUser.user_id,
+      domainId,
+    );
+
+  for (let i = 0; i < ready.length; i += BATCH_IMPORT_CHUNK) {
+    const chunk = ready.slice(i, i + BATCH_IMPORT_CHUNK);
     try {
-      await c.env.DB.prepare(
-        `INSERT INTO short_links (short_code, target_url, name, custom_alias, status, redirect_type, created_by, domain_id)
-         VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`
-      ).bind(
-        shortCode,
-        targetUrl,
-        item.name || '',
-        aliasInput || null,
-        defaultRedirectType,
-        currentUser.user_id,
-        defaultDomain?.id || null,
-      ).run();
+      await c.env.DB.batch(chunk.map(insertOne));
+      for (const candidate of chunk) {
+        results[candidate.index] = {
+          success: true,
+          short_code: candidate.shortCode,
+          target_url: candidate.targetUrl,
+        };
+      }
     } catch {
-      // 并发下仍可能撞唯一索引，单条失败不影响整批
-      results.push({ success: false, error: '该别名已被占用', target_url: targetUrl });
-      continue;
+      for (const candidate of chunk) {
+        try {
+          await insertOne(candidate).run();
+          results[candidate.index] = {
+            success: true,
+            short_code: candidate.shortCode,
+            target_url: candidate.targetUrl,
+          };
+        } catch {
+          results[candidate.index] = {
+            success: false,
+            error: '该别名已被占用',
+            target_url: candidate.targetUrl,
+          };
+        }
+      }
     }
-
-    results.push({ success: true, short_code: shortCode, target_url: targetUrl });
   }
 
   await logAudit(c.env.DB, currentUser.user_id, 'batch_import_links', c.req.raw, 'link', undefined, JSON.stringify({ count: body.links.length }));
 
-  return jsonResponse({ results });
+  // 显式指定了自定义别名的条目可能是刚删除/刚驳回过的别名：清掉同 key 的墓碑。
+  // 只处理自定义别名（随机短码不可能与旧短链撞名），避免 500 条随机码产生无谓的 KV 删除。
+  const tombstoneCodes = ready.filter((candidate) => candidate.alias);
+  if (tombstoneCodes.length > 0) {
+    c.executionCtx.waitUntil(
+      Promise.all(tombstoneCodes.map((candidate) => clearLinkTombstone(c.env, candidate.shortCode, domainId)))
+    );
+  }
+
+  return jsonResponse({
+    results: results.map((item) => item ?? { success: false, error: '未处理', target_url: '' }),
+  });
 });
 
 // 展开用户管理的项目组：管理组自身 + 其所有子组

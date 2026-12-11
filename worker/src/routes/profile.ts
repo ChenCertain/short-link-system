@@ -8,6 +8,12 @@ import {
   verifyPassword,
   signJWT,
   generateVerifyCode,
+  validatePasswordStrength,
+  insertVerificationCode,
+  findVerificationCode,
+  consumeVerificationCode,
+  recordVerificationFailure,
+  bumpTokenVersion,
 } from '../utils';
 import { authMiddleware, logAudit } from '../middleware';
 import { sendVerificationEmail, isSmtpConfigured } from '../services/email';
@@ -19,7 +25,8 @@ profile.use('*', authMiddleware);
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const NAME_MAX_LENGTH = 32;
-const PASSWORD_MIN_LENGTH = 8;
+// 换绑邮箱验证码：单码最多 5 次尝试，超过即作废（审计 groups.md C5）
+const EMAIL_CODE_MAX_ATTEMPTS = 5;
 
 interface ProfileUser {
   id: number;
@@ -31,16 +38,24 @@ interface ProfileUser {
   last_login_at: number | null;
   last_login_ip: string | null;
   created_at: number;
+  token_version?: number;
 }
 
 async function getProfileUser(db: D1Database, userId: number): Promise<ProfileUser | null> {
-  return db
-    .prepare(
-      `SELECT id, email, name, role, status, password_hash, last_login_at, last_login_ip, created_at
-       FROM users WHERE id = ?`
-    )
-    .bind(userId)
-    .first<ProfileUser>();
+  const base = `SELECT id, email, name, role, status, password_hash, last_login_at, last_login_ip, created_at, token_version
+       FROM users WHERE id = ?`;
+  try {
+    return await db.prepare(base).bind(userId).first<ProfileUser>();
+  } catch {
+    // 迁移 0012 未执行时降级（无 token_version 列）
+    return db
+      .prepare(
+        `SELECT id, email, name, role, status, password_hash, last_login_at, last_login_ip, created_at, 0 AS token_version
+         FROM users WHERE id = ?`,
+      )
+      .bind(userId)
+      .first<ProfileUser>();
+  }
 }
 
 function toPublicUser(user: ProfileUser, patch: Partial<Pick<ProfileUser, 'name' | 'email'>> = {}) {
@@ -114,20 +129,34 @@ profile.put('/', async (c) => {
         return jsonResponse({ error: '该邮箱已被其他账户使用' }, 400);
       }
 
-      const codeRecord = await c.env.DB.prepare(
-        "SELECT id, code FROM verification_codes WHERE email = ? AND purpose = 'change_email' AND used = 0 AND expires_at > ? ORDER BY created_at DESC LIMIT 1"
-      )
-        .bind(email, Math.floor(Date.now() / 1000))
-        .first<{ id: number; code: string }>();
+      // 只接受「本账号发起」的换绑验证码：他人邮箱收到的验证码无法拿来换绑
+      // （审计 groups.md C5，依赖迁移 0012 的 verification_codes.user_id）
+      const codeRecord = await findVerificationCode(c.env.DB, {
+        email,
+        purpose: 'change_email',
+        userId: user.id,
+      });
 
       if (!codeRecord || codeRecord.code !== body.verify_code.trim()) {
+        // 只有在「确实存在一条本账号的有效验证码」时才写审计与计数，
+        // 避免无验证码时被反复调用造成审计写放大（每组码最多 5 条）
+        if (codeRecord) {
+          await recordVerificationFailure(c.env.DB, codeRecord.id, EMAIL_CODE_MAX_ATTEMPTS);
+          await logAudit(
+            c.env.DB,
+            user.id,
+            'email_change_failed',
+            c.req.raw,
+            'user',
+            user.id,
+            JSON.stringify({ reason: 'verify_code_invalid' }),
+          );
+        }
         return jsonResponse({ error: '验证码错误或已过期' }, 400);
       }
 
-      const consumed = await c.env.DB.prepare(
-        'UPDATE verification_codes SET used = 1 WHERE id = ? AND used = 0'
-      ).bind(codeRecord.id).run();
-      if (Number(consumed.meta.changes || 0) === 0) {
+      const consumed = await consumeVerificationCode(c.env.DB, codeRecord.id);
+      if (!consumed) {
         return jsonResponse({ error: '验证码已使用，请重新获取' }, 400);
       }
 
@@ -162,10 +191,15 @@ profile.put('/', async (c) => {
     JSON.stringify({ name: newName, email: newEmail })
   );
 
-  // 邮箱变更后原 JWT 中的 email 已过期，重新签发一个
+  // 邮箱变更后原 JWT 中的 email 已过期，重新签发一个（token_version 保持不变）
   const token = newEmail
     ? await signJWT(
-        { user_id: user.id, email: newEmail, role: user.role === 'super_admin' ? 'super_admin' : 'user' },
+        {
+          user_id: user.id,
+          email: newEmail,
+          role: user.role === 'super_admin' ? 'super_admin' : 'user',
+          token_version: Number(user.token_version ?? 0),
+        },
         c.env.JWT_SECRET
       )
     : undefined;
@@ -209,11 +243,14 @@ profile.post('/email-code', async (c) => {
   const code = generateVerifyCode();
   const expiresAt = Math.floor(Date.now() / 1000) + 600; // 10 分钟
 
-  await c.env.DB.prepare(
-    "INSERT INTO verification_codes (email, code, purpose, expires_at) VALUES (?, ?, 'change_email', ?)"
-  )
-    .bind(email, code, expiresAt)
-    .run();
+  // 绑定发起换绑的账号：他人的验证码不能用于本账号换绑，反之亦然
+  await insertVerificationCode(c.env.DB, {
+    email,
+    code,
+    purpose: 'change_email',
+    expiresAt,
+    userId: user.id,
+  });
 
   await c.env.KV.put(rateKey, '1', { expirationTtl: 60 });
 
@@ -251,8 +288,9 @@ profile.put('/password', async (c) => {
   if (!newPassword) {
     return jsonResponse({ error: '请输入新密码' }, 400);
   }
-  if (newPassword.length < PASSWORD_MIN_LENGTH) {
-    return jsonResponse({ error: `密码长度至少 ${PASSWORD_MIN_LENGTH} 位` }, 400);
+  const passwordError = validatePasswordStrength(newPassword, user.email);
+  if (passwordError) {
+    return jsonResponse({ error: passwordError }, 400);
   }
 
   const passwordSet = Boolean(user.password_hash);
@@ -274,9 +312,26 @@ profile.put('/password', async (c) => {
     .bind(hash, Math.floor(Date.now() / 1000), user.id)
     .run();
 
+  // 令牌吊销：旧 JWT 在下一次请求即被 authMiddleware 拒绝（审计 C-3）。
+  // 前端拿到 401 会清空本地令牌并跳回登录页，因此这里同时返回新令牌，
+  // 让「改口令的本人」保持登录、而「泄漏出去的旧令牌」立即失效。
+  await bumpTokenVersion(c.env.DB, user.id);
+  // 以数据库里的实际值签发（迁移 0012 未执行时 bump 会降级，不能直接用旧值 +1）
+  const refreshed = await getProfileUser(c.env.DB, user.id);
+  const nextVersion = Number(refreshed?.token_version ?? 0);
+  const nextToken = await signJWT(
+    {
+      user_id: user.id,
+      email: user.email,
+      role: user.role === 'super_admin' ? 'super_admin' : 'user',
+      token_version: nextVersion,
+    },
+    c.env.JWT_SECRET,
+  );
+
   await logAudit(c.env.DB, user.id, 'change_password', c.req.raw, 'user', user.id);
 
-  return jsonResponse({ success: true, password_set: true });
+  return jsonResponse({ success: true, password_set: true, token: nextToken });
 });
 
 export default profile;

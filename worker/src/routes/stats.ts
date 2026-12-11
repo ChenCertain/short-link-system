@@ -320,16 +320,20 @@ stats.get('/link/:id', async (c) => {
     return jsonResponse({ error: '短链不存在' }, 404);
   }
 
-  // 权限检查：创建者 / 超级管理员直接放行；
-  // 组内他人短链需同时满足「组可见」与「查看短链数据」权限（管理员默认拥有，可被单独关闭）
-  if (currentUser.role !== 'super_admin' && link.created_by !== currentUser.user_id) {
-    const allowed = link.group_id
-      ? (await isGroupVisibleToUser(c.env.DB, currentUser.user_id, link.group_id)) &&
-        (await hasGroupPermission(c.env.DB, currentUser.user_id, link.group_id, 'link.view.data'))
-      : false;
-    if (!allowed) {
-      return jsonResponse({ error: '没有查看该短链数据的权限，请联系项目组管理员' }, 403);
-    }
+  // 权限检查：数据权限统一由 link.view.data 决定，创建者身份不再短路。
+  // 该权限的语义就是「查看点击趋势、来源、地区与访问明细（含访问者 IP）」，
+  // 组管理员可以按人撤销；撤销后创建者也不能再从自己的身份绕过去读明文 IP。
+  // 例外：没有项目组的个人短链不存在组权限可继承，创建者本人按数据所有者放行。
+  let canViewData = currentUser.role === 'super_admin';
+  if (!canViewData && link.group_id) {
+    canViewData = (await isGroupVisibleToUser(c.env.DB, currentUser.user_id, link.group_id))
+      && (await hasGroupPermission(c.env.DB, currentUser.user_id, link.group_id, 'link.view.data'));
+  }
+  if (!canViewData && !link.group_id && link.created_by === currentUser.user_id) {
+    canViewData = true;
+  }
+  if (!canViewData) {
+    return jsonResponse({ error: '没有查看该短链数据的权限，请联系项目组管理员' }, 403);
   }
 
   const days = parseDays(c.req.query('days'));
@@ -400,15 +404,30 @@ stats.get('/link/:id', async (c) => {
     c.env.DB.prepare(uaGroupSql(browserExpr)).bind(linkId, startDay).all<{ name: string; count: number }>(),
     c.env.DB.prepare(uaGroupSql(osExpr)).bind(linkId, startDay).all<{ name: string; count: number }>(),
     c.env.DB.prepare(uaGroupSql(deviceExpr)).bind(linkId, startDay).all<{ name: string; count: number }>(),
-    // 最近访问明细（含访问 IP / 地区）
+    // 最近访问明细（含访问 IP / 地区）——与其它 7 个子查询同样受 days 时间窗约束
     c.env.DB.prepare(
       `SELECT timestamp, ip, country, region, city, referer, user_agent
-       FROM access_logs WHERE short_link_id = ?
+       FROM access_logs WHERE short_link_id = ? AND timestamp >= ?
        ORDER BY timestamp DESC LIMIT 50`,
     )
-      .bind(linkId)
-      .all(),
+      .bind(linkId, startDay)
+      .all<{ timestamp: number; ip: string | null; country: string | null; region: string | null; city: string | null; referer: string | null; user_agent: string | null }>(),
   ]);
+
+  // 第二道闸：没有 link.view.data 时不下发明文 ip / user_agent / referer。
+  // 上面的 403 是主闸（无权限直接拒绝），这里保证即使将来放宽成「只给聚合数据」，
+  // 敏感列也不会跟着漏出去。
+  const recentRows = canViewData
+    ? recent.results
+    : recent.results.map((row) => ({
+        timestamp: row.timestamp,
+        country: row.country,
+        region: row.region,
+        city: row.city,
+        ip: null,
+        referer: null,
+        user_agent: null,
+      }));
 
   // 不把访问密码哈希返回给前端（统计页只需要展示信息）
   const publicLink: Record<string, unknown> = { ...link };
@@ -423,7 +442,7 @@ stats.get('/link/:id', async (c) => {
     browsers: browsers.results,
     os: osStats.results,
     devices: devices.results,
-    recent: recent.results,
+    recent: recentRows,
   });
 });
 

@@ -4,9 +4,9 @@
  * 输出：worker/wrangler.build.toml（已被 .gitignore 忽略，不会提交）
  *
  * 只注入「构建期必须写进配置文件」的资源 ID（D1 / KV / Worker 名）。
- * 运行时环境变量（TURNSTILE_SITE_KEY、SMTP_*、PAGES_DOMAIN、WORKER_HOST 等）
- * 一律在 Cloudflare 控制台的「变量和密钥」中维护，不写入配置文件，
- * 避免 `wrangler deploy` 用配置文件里的空值覆盖线上已有变量。
+ * 运行时环境变量（JWT_SECRET、TURNSTILE_*、SMTP_*、PAGES_DOMAIN、WORKER_HOST、
+ * CORS_ALLOWED_ORIGINS、RATE_LIMIT_* 等）一律在 Cloudflare 控制台的「变量和密钥」中维护，
+ * 不写入配置文件，避免 `wrangler deploy` 用配置文件里的空值覆盖线上已有变量。
  *
  * 用法：
  *   D1_DATABASE_ID=xxx KV_NAMESPACE_ID=yyy node scripts/gen-wrangler.mjs
@@ -31,17 +31,26 @@ const fields = [
 ]
 
 /**
- * 运行时变量：不再写入配置文件，仅在缺少时给出提醒。
- * 这些变量需要在 Cloudflare「Worker → 设置 → 变量和密钥」中配置。
+ * 运行时变量：不再写入配置文件，仅在生成完成后列出提醒。
+ * 这些变量需要在 Cloudflare「Worker → 设置 → 变量和密钥」中配置（本地开发写在 worker/.dev.vars）。
+ * 覆盖 worker/src/types.ts 中 Env 声明的全部运行时项，避免「支持但没人知道」。
  */
 const runtimeOnlyVars = [
+  'JWT_SECRET',
   'TURNSTILE_SITE_KEY',
+  'TURNSTILE_SECRET_KEY',
   'SMTP_HOST',
   'SMTP_PORT',
   'SMTP_USER',
+  'SMTP_PASS',
   'SMTP_FROM',
   'PAGES_DOMAIN',
   'WORKER_HOST',
+  'CORS_ALLOWED_ORIGINS',
+  'RATE_LIMIT_LOGIN_FAIL_MAX',
+  'RATE_LIMIT_LOGIN_FAIL_WINDOW',
+  'RATE_LIMIT_SEND_IP_MAX',
+  'RATE_LIMIT_SEND_IP_WINDOW',
 ]
 
 const overrides = new Map()

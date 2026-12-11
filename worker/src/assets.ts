@@ -8,10 +8,19 @@ const IMMUTABLE = 'public, max-age=31536000, immutable';
 const HTML_CACHE = 'public, max-age=0, must-revalidate';
 const ASSET_CACHE = 'public, max-age=86400';
 
-/** HTML 响应的基础安全头（防内容嗅探 / 引用信息外泄） */
+/**
+ * HTML 响应的基础安全头（防内容嗅探 / 引用信息外泄 / 点击劫持）。
+ * 所有返回 HTML 的地方（静态入口、SPA 回退、跳转提示页、密码页）都必须复用这一份，
+ * 避免服务端各处自拼响应头导致口径漂移：
+ * - X-Frame-Options: DENY —— 老旧浏览器没有 frame-ancestors 支持，两者都下发；
+ * - CSP 只声明 frame-ancestors / base-uri / object-src，不写 default-src，
+ *   否则会连带禁止内联脚本与样式，把密码页与 SPA 一起打死。
+ */
 export const HTML_SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Content-Security-Policy': "frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
 };
 
 /** 无扩展名的路径（含根路径）都由 SPA 渲染，按 HTML 处理 */

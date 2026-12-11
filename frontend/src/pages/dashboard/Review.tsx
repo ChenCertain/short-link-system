@@ -15,10 +15,10 @@ import {
   Modal,
 } from '@/components/ui'
 import { useToast } from '@/components/Toast'
-import { formatDateTime } from '@/lib/utils'
+import { buildShortUrl, formatDateTime } from '@/lib/utils'
 
 function shortUrl(link: ReviewLink) {
-  return link.domain_name ? `https://${link.domain_name}/${link.short_code}` : `/${link.short_code}`
+  return buildShortUrl(link.domain_name, link.short_code)
 }
 
 export default function Review() {
@@ -134,7 +134,7 @@ export default function Review() {
                         {link.name || '（未命名）'}
                       </p>
                       {/* 移动端：在短链单元格下方补充目标链接 */}
-                      <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-500 sm:hidden" title={link.target_url}>
+                      <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-400 sm:hidden" title={link.target_url}>
                         {link.target_url}
                       </p>
                     </td>

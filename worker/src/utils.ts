@@ -17,14 +17,19 @@ export function generateShortCode(length: number = 6): string {
 // 自定义别名（短码）长度上限
 const ALIAS_MAX_LENGTH = 64;
 
-/** 规范化主机名：去协议、去路径、去端口，统一小写 */
+/**
+ * 规范化主机名：去协议、去路径、去端口、去结尾点，统一小写。
+ * 结尾点（`s.a.com.` 是 FQDN 的合法写法，浏览器地址栏不显示）必须去掉，
+ * 否则 `s.a.com.` 会被当成「未登记域名」而落到 domain_id IS NULL 的短链桶（审计 links.md H-2）。
+ */
 export function normalizeHost(value: string): string {
   return (value || '')
     .trim()
     .toLowerCase()
     .replace(/^https?:\/\//, '')
     .replace(/\/.*$/, '')
-    .replace(/:\d+$/, '');
+    .replace(/:\d+$/, '')
+    .replace(/\.+$/, '');
 }
 
 /** HTML 转义（用于拼接跳转页与邮件模板） */
@@ -98,6 +103,54 @@ export async function verifyPassword(password: string, storedHash: string): Prom
   const computedParts = computedHash.split('$');
   const computedHashValue = computedParts[3];
   return timingSafeEqual(expectedHash, computedHashValue);
+}
+
+/**
+ * 口令强度校验：通过返回 null，否则返回给用户看的错误提示。
+ * 审计 C-6：只校验长度会让 `12345678` / `password` 这类口令通过，
+ * 配合「在线口令猜测」入口等于没有门槛，因此补上字符类别与常见弱口令检查。
+ * 最小长度沿用既有 8 位（前端文案一致），不引入破坏性变更。
+ */
+const PASSWORD_MIN_LENGTH = 8;
+const PASSWORD_MAX_LENGTH = 128;
+const WEAK_PASSWORDS = new Set([
+  '12345678', '123456789', '1234567890', '11111111', '00000000', '88888888',
+  'password', 'password1', 'password123', 'passw0rd', 'p@ssword', 'qwertyui',
+  'qwerty123', 'abc12345', 'abcd1234', 'a1234567', 'admin123', 'administrator',
+  'iloveyou', 'letmein1', 'welcome1', 'changeme', 'test1234', 'guest1234',
+  'woaini1314', '5201314520', 'asdfghjk', 'zxcvbnm1', '1qaz2wsx', '1q2w3e4r',
+]);
+
+export function validatePasswordStrength(password: string, email?: string): string | null {
+  if (typeof password !== 'string' || password.length < PASSWORD_MIN_LENGTH) {
+    return `密码长度至少 ${PASSWORD_MIN_LENGTH} 位`;
+  }
+  if (password.length > PASSWORD_MAX_LENGTH) {
+    return `密码最长 ${PASSWORD_MAX_LENGTH} 位`;
+  }
+  const hasLetter = /[a-zA-Z]/.test(password);
+  const hasDigit = /\d/.test(password);
+  const hasSymbol = /[^a-zA-Z0-9]/.test(password);
+  // 纯数字 / 纯字母 / 纯符号都太容易被字典命中，要求至少两类字符
+  if ([hasLetter, hasDigit, hasSymbol].filter(Boolean).length < 2) {
+    return '密码需同时包含字母、数字或符号中的至少两类';
+  }
+  // 单字符重复（aaaaaaaa / 11111111）
+  if (/^(.)\1+$/.test(password)) {
+    return '密码不能是同一个字符的重复';
+  }
+  if (WEAK_PASSWORDS.has(password.toLowerCase())) {
+    return '密码过于常见，请更换更复杂的密码';
+  }
+  // 与邮箱前缀相同或仅在其后追加年份/序号（zhangsan@corp.com → zhangsan / zhangsan1 / zhangsan2024）
+  const localPart = (email || '').split('@')[0].trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (localPart.length >= 4) {
+    const core = password.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (core === localPart || (core.startsWith(localPart) && core.length - localPart.length <= 4)) {
+      return '密码不能与邮箱前缀相同';
+    }
+  }
+  return null;
 }
 
 // IP 脱敏哈希
@@ -216,7 +269,7 @@ function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function timingSafeEqual(a: string, b: string): boolean {
+export function timingSafeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let result = 0;
   for (let i = 0; i < a.length; i++) {
@@ -279,6 +332,125 @@ export function redactAuditDetail(detail: string | null | undefined): string | n
     return JSON.stringify(redactValue(JSON.parse(trimmed)));
   } catch {
     return detail;
+  }
+}
+
+// ========== 邮箱验证码（迁移 0012：user_id 绑定 + attempts 次数）==========
+// 迁移 0012 未执行时全部降级为原行为（只按邮箱匹配、不记次数），与其余迁移的兼容策略一致。
+
+export interface VerificationCodeRecord {
+  id: number;
+  code: string;
+  attempts: number;
+}
+
+const NO_SUCH_COLUMN = /no such column/i;
+
+/**
+ * 写入验证码。`userId` 为申请该验证码的账号；`null` 表示不绑定账号
+ * （仅首次初始化 `/init` 使用：此时系统里还没有任何用户）。
+ */
+export async function insertVerificationCode(
+  db: D1Database,
+  params: { email: string; code: string; purpose: string; expiresAt: number; userId?: number | null },
+): Promise<void> {
+  const { email, code, purpose, expiresAt, userId } = params;
+  try {
+    await db
+      .prepare(
+        'INSERT INTO verification_codes (email, code, purpose, expires_at, user_id) VALUES (?, ?, ?, ?, ?)',
+      )
+      .bind(email, code, purpose, expiresAt, userId ?? null)
+      .run();
+  } catch (err) {
+    if (!NO_SUCH_COLUMN.test(String(err))) throw err;
+    await db
+      .prepare('INSERT INTO verification_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)')
+      .bind(email, code, purpose, expiresAt)
+      .run();
+  }
+}
+
+/**
+ * 取该邮箱该用途下最新一条未使用、未过期的验证码。
+ * 传入 `userId` 时只接受绑定到该账号的验证码——他人邮箱收到的验证码不能拿来换绑
+ * 自己的邮箱（审计 groups.md C5）。`userId` 为 null 时只匹配未绑定账号的验证码。
+ */
+export async function findVerificationCode(
+  db: D1Database,
+  params: { email: string; purpose: string; userId?: number | null },
+): Promise<VerificationCodeRecord | null> {
+  const { email, purpose, userId } = params;
+  const now = Math.floor(Date.now() / 1000);
+  const base = 'FROM verification_codes WHERE email = ? AND purpose = ? AND used = 0 AND expires_at > ?';
+  const order = 'ORDER BY created_at DESC LIMIT 1';
+
+  const withBinding = `SELECT id, code, attempts ${base} AND ${userId === null || userId === undefined ? 'user_id IS NULL' : 'user_id = ?'} ${order}`;
+  const bindingArgs: (string | number)[] =
+    userId === null || userId === undefined ? [email, purpose, now] : [email, purpose, now, userId];
+  try {
+    return await db.prepare(withBinding).bind(...bindingArgs).first<VerificationCodeRecord>();
+  } catch (err) {
+    if (!NO_SUCH_COLUMN.test(String(err))) throw err;
+  }
+
+  // 降级 1：迁移 0012 未执行（无 user_id 列），仍可读 attempts
+  const plain = `SELECT id, code, attempts ${base} ${order}`;
+  try {
+    return await db.prepare(plain).bind(email, purpose, now).first<VerificationCodeRecord>();
+  } catch (err) {
+    if (!NO_SUCH_COLUMN.test(String(err))) throw err;
+  }
+
+  // 降级 2：0012 之前的老库，两列都没有
+  return db
+    .prepare(`SELECT id, code, 0 AS attempts ${base} ${order}`)
+    .bind(email, purpose, now)
+    .first<VerificationCodeRecord>();
+}
+
+/** 原子消费验证码：并发提交同一个码时只有一次返回 true */
+export async function consumeVerificationCode(db: D1Database, id: number): Promise<boolean> {
+  const result = await db
+    .prepare('UPDATE verification_codes SET used = 1 WHERE id = ? AND used = 0')
+    .bind(id)
+    .run();
+  return Number(result.meta.changes || 0) > 0;
+}
+
+/**
+ * 验证码校验失败：尝试次数 +1，达到上限（默认 5 次）即把该验证码标记为已使用。
+ * 审计 groups.md C5：没有次数上限时 6 位码可在 10 分钟内被反复试。
+ */
+export async function recordVerificationFailure(
+  db: D1Database,
+  id: number,
+  maxAttempts: number = 5,
+): Promise<void> {
+  try {
+    await db
+      .prepare(
+        'UPDATE verification_codes SET attempts = attempts + 1, used = CASE WHEN attempts + 1 >= ? THEN 1 ELSE used END WHERE id = ?',
+      )
+      .bind(maxAttempts, id)
+      .run();
+  } catch (err) {
+    // 迁移 0012 未执行时降级：仅靠 IP 维度限流兜底
+    if (!NO_SUCH_COLUMN.test(String(err))) throw err;
+  }
+}
+
+// ========== 令牌吊销 ==========
+
+/**
+ * 令牌版本 +1：改口令 / 管理员重置口令后调用，旧 JWT 在下一次请求即被 authMiddleware 拒绝
+ * （审计 C-3）。迁移 0012 未执行时列不存在，降级为「旧令牌仍在有效期内可用」。
+ */
+export async function bumpTokenVersion(db: D1Database, userId: number): Promise<void> {
+  try {
+    await db.prepare('UPDATE users SET token_version = token_version + 1 WHERE id = ?').bind(userId).run();
+  } catch (err) {
+    if (!NO_SUCH_COLUMN.test(String(err))) throw err;
   }
 }
 

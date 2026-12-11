@@ -96,6 +96,14 @@ export function isSmtpConfigured(env: SmtpEnv): boolean {
   return Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS);
 }
 
+/** 日志里只保留可定位的脱敏邮箱：`ab***@corp.com` */
+function maskEmailAddress(email: string): string {
+  const [local, domain] = (email || '').split('@');
+  if (!domain) return '***';
+  const head = local.slice(0, 2);
+  return `${head}${local.length > 2 ? '***' : '**'}@${domain}`;
+}
+
 export async function sendVerificationEmail(
   email: string,
   code: string,
@@ -103,8 +111,13 @@ export async function sendVerificationEmail(
   purpose: VerifyPurpose = 'login',
 ): Promise<boolean> {
   if (!isSmtpConfigured(env)) {
-    // 未配置 SMTP 时（本地开发），验证码打印到控制台，并由接口返回给前端自动填充
-    console.warn('[email] SMTP 未配置，验证码为：', code);
+    // 未配置 SMTP 时（本地开发），接口会把验证码返回给前端自动填（仅 localhost）。
+    // 审计 C-4：验证码绝不能写进日志——日志会被 Logpush / wrangler tail 带出 Worker，
+    // 任何能读日志的人都能据此登录任意账号。这里只记录「谁在什么用途下发了码」。
+    console.warn('[email] SMTP 未配置，验证码未发送（仅记录收件人与用途）', {
+      to: maskEmailAddress(email),
+      purpose,
+    });
     return true;
   }
 

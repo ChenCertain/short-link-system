@@ -45,6 +45,17 @@ export function timestampToLocalInput(ts?: number | null): string {
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`
 }
 
+/**
+ * 拼接短链访问地址。
+ * 域名部分沿用当前页面协议（本地/内网以 http 访问时不能硬编码 https，否则复制出的地址打不开），
+ * 未绑定域名时回落到当前站点 origin。四处（列表/详情/成员短链/用户短链）统一走这里。
+ */
+export function buildShortUrl(domainName: string | null | undefined, shortCode: string): string {
+  if (!domainName) return `${window.location.origin}/${shortCode}`
+  const scheme = window.location.protocol === 'http:' ? 'http' : 'https'
+  return `${scheme}://${domainName}/${shortCode}`
+}
+
 /** 复制文本到剪贴板 */
 export async function copyText(text: string): Promise<boolean> {
   try {

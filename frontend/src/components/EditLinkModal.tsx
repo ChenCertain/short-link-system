@@ -293,6 +293,8 @@ export function EditLinkModal({ link, groups, onClose, onSaved }: EditLinkModalP
           <Input
             id="edit-code"
             maxLength={64}
+            aria-invalid={!!error}
+            aria-describedby={error ? 'edit-link-error' : undefined}
             value={form.custom_alias}
             onChange={(e) => setForm({ ...form, custom_alias: e.target.value })}
           />
@@ -322,6 +324,8 @@ export function EditLinkModal({ link, groups, onClose, onSaved }: EditLinkModalP
             <Input
               id="edit-target"
               className="flex-1"
+              aria-invalid={!!error}
+              aria-describedby={error ? 'edit-link-error' : undefined}
               value={splitProtocol(form.target_url).rest}
               onChange={(e) => setForm({ ...form, target_url: withProtocol(protocol, e.target.value) })}
             />
@@ -418,7 +422,8 @@ export function EditLinkModal({ link, groups, onClose, onSaved }: EditLinkModalP
           </label>
         </div>
 
-        {error && <ErrorText>{error}</ErrorText>}
+        {/* 错误文案 id 与别名 / 目标链接输入框的 aria-describedby 对应 */}
+        <div id="edit-link-error">{error && <ErrorText>{error}</ErrorText>}</div>
       </form>
     </Modal>
   )

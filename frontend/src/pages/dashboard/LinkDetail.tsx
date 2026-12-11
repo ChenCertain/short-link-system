@@ -19,12 +19,12 @@ import { QRCodeModal } from '@/components/QRCodeModal'
 import WorldMap from '@/components/WorldMap'
 import RegionRanking from '@/components/RegionRanking'
 import { useToast } from '@/components/Toast'
-import { copyText, formatDateTime, formatMonthDay } from '@/lib/utils'
+import { buildShortUrl, copyText, formatDateTime, formatMonthDay } from '@/lib/utils'
 import { countryLabel } from '@/lib/countries'
 
 function shortUrl(domain: string | null | undefined, code: string) {
-  const path = domain ? `https://${domain}/${code}` : `/${code}`
-  return path.startsWith('/') ? `${window.location.origin}${path}` : path
+  // 与短链列表共用同一套协议推导（http 部署下不能硬编码 https）
+  return buildShortUrl(domain, code)
 }
 
 export default function LinkDetail() {
@@ -39,7 +39,12 @@ export default function LinkDetail() {
   const [qrOpen, setQrOpen] = useState(false)
 
   useEffect(() => {
-    if (!linkId) return
+    // /dashboard/links/abc 这类非法 id：直接给出错误态，不能停在永久 loading
+    if (!Number.isFinite(linkId) || linkId <= 0) {
+      setLoading(false)
+      setError('短链 ID 无效，请从「短链管理」列表进入')
+      return
+    }
     // 切换天数时丢弃过期响应，避免旧数据覆盖新结果
     let cancelled = false
     setLoading(true)

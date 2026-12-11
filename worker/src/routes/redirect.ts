@@ -5,7 +5,14 @@ import type { Context } from 'hono';
 import type { Env } from '../types';
 import { escapeHtml, getRequestIP, hashIP, normalizeHost, RESERVED_CODES, isSafeHttpUrl } from '../utils';
 import { fetchIndexHtml, serveStatic, HTML_SECURITY_HEADERS } from '../assets';
-import { LINK_CACHE_EDGE_TTL, LINK_CACHE_TTL, linkCacheKey } from '../cache';
+import {
+  LINK_CACHE_EDGE_TTL,
+  LINK_CACHE_TTL,
+  linkCacheKey,
+  getLinkTombstone,
+  type LinkTombstone,
+  type LinkTombstoneReason,
+} from '../cache';
 import { clearRateLimit, getRateLimit, incrementRateLimit } from '../ratelimit';
 
 const redirect = new Hono<{ Bindings: Env }>();
@@ -14,6 +21,21 @@ const redirect = new Hono<{ Bindings: Env }>();
 // 而且每次校验都要跑一遍 PBKDF2（10 万次迭代），也会成为免鉴权的计算放大入口。
 const PASSWORD_FAIL_LIMIT = 10;
 const PASSWORD_FAIL_WINDOW = 900;
+
+// 点击去重窗口（秒）：同一 IP 对同一短链在该窗口内只计一次，
+// 避免用 curl 循环把 click_count / 访问明细刷成任意值（同时也是免登录的 D1 写放大）。
+const CLICK_DEDUPE_WINDOW = 60;
+
+/**
+ * 规范化"访问域名"，用于短链解析与缓存 key。
+ * 在 normalizeHost（去协议 / 去路径 / 去端口 / 转小写）之外再剥掉结尾的点：
+ * `s.a.com.` 与 `s.a.com` 在 DNS 上是同一个主机，但等值查询会把尾点版本当成
+ * "未登记域名"，从而回落到「无域名桶」（domain_id IS NULL）——那等于绕过了
+ * 域名与短码的隔离，可以拿别人的域名投放自己的短链。
+ */
+function canonicalRequestHost(host: string): string {
+  return normalizeHost(host).replace(/\.+$/, '');
+}
 
 /** 访问密码失败的计数桶（与登录失败分开，避免互相影响） */
 function passwordFailKey(request: Request): string {
@@ -70,7 +92,14 @@ function noticePage(title: string, description: string, status: number): Respons
     <div class="code">HTTP ${status}</div>
   </div>
 </body></html>`;
-  return new Response(html, { status, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...HTML_SECURITY_HEADERS,
+    },
+  });
 }
 
 interface ShortLinkRow {
@@ -91,6 +120,8 @@ interface ShortLinkRow {
  * 按短码 + 访问域名查询短链（只取跳转所需字段）。
  * 严格等值匹配：域名已登记时为该域名下的记录，域名未登记时为无域名归属（domain_id 为 NULL）的记录。
  * 两种情况互不串通，绝不会返回其他域名下的短链。
+ * 注意：host 必须是 canonicalRequestHost() 处理过的值（结尾点已剥离），否则
+ * `s.a.com.` 会被当成"未登记域名"从而命中无域名桶。
  */
 async function queryLinkForHost(
   db: D1Database,
@@ -151,6 +182,8 @@ async function loadLink(
  * - 访问域名已登记：只查该域名下的短链，查不到即 404；
  * - 访问域名未登记：只查无域名归属（domain_id 为 NULL）的短链。
  * 两种情况互不串通，因此 s.b.com/1 不可能命中 s.a.com/1 的记录。
+ * 域名先经 canonicalRequestHost 规范化，带结尾点的写法（s.a.com.）与正式写法等价，
+ * 不会退化成"未登记域名"而落到无域名桶。
  */
 async function resolveLinkByCode(
   env: Env,
@@ -158,7 +191,7 @@ async function resolveLinkByCode(
   host: string,
   ctx?: WaitUntilCtx
 ): Promise<ShortLinkRow | null> {
-  const target = normalizeHost(host);
+  const target = canonicalRequestHost(host);
   if (!target) return null;
   return loadLink(env, code, target, ctx);
 }
@@ -261,7 +294,11 @@ function passwordPage(status = 401): Response {
 </body></html>`;
   return new Response(html, {
     status,
-    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...HTML_SECURITY_HEADERS,
+    },
   });
 }
 
@@ -293,6 +330,31 @@ type LinkAvailabilityState = {
 
 type LinkBlockReason = { title: string; message: string; status: number };
 
+/**
+ * 墓碑原因 → 提示页。文案与 getLinkBlockReason() 一一对应，
+ * 因此「刚下线」和「缓存过期后」用户看到的是同一个页面，不会出现两套口径。
+ */
+const TOMBSTONE_NOTICE: Record<LinkTombstoneReason, LinkBlockReason> = {
+  pending: { title: '短链审核中', message: '该短链正在等待管理员审核，审核通过后即可访问', status: 403 },
+  rejected: { title: '短链未通过审核', message: '该短链未通过管理员审核', status: 403 },
+  disabled: { title: '短链已停用', message: '该短链已被管理员停用，暂时无法访问', status: 403 },
+  deleted: { title: '短链不存在', message: '该短链可能已被删除或从未创建', status: 404 },
+  domain_disabled: { title: '短链已停用', message: '该短链所在域名已停用，暂时无法访问', status: 403 },
+};
+
+/** 命中下线墓碑时的响应（已删除走 SPA 404，其余走与状态门禁同一套提示页） */
+async function tombstoneResponse(
+  c: Context<{ Bindings: Env }>,
+  tombstone: LinkTombstone,
+): Promise<Response> {
+  if (tombstone.reason === 'deleted') return spaPage(c, 404);
+  const notice = TOMBSTONE_NOTICE[tombstone.reason];
+  const message = tombstone.reason === 'rejected' && tombstone.note
+    ? `原因：${tombstone.note}`
+    : notice.message;
+  return noticePage(notice.title, message, notice.status);
+}
+
 // 统一校验短链是否可访问（审核状态 / 停用 / 过期）
 // 跳转页与密码校验接口共用同一套规则，避免通过密码接口绕过状态检查
 async function getLinkBlockReason(env: Env, link: LinkAvailabilityState): Promise<LinkBlockReason | null> {
@@ -320,22 +382,33 @@ async function getLinkBlockReason(env: Env, link: LinkAvailabilityState): Promis
 }
 
 // 记录访问日志（异步执行，失败不影响跳转）
+// 去重：同一 (short_link_id, ip_hash) 在 CLICK_DEDUPE_WINDOW 秒内只记录一次，
+// 既防止刷量把统计刷爆，也避免免登录请求造成 D1 写放大。
+// 调用方必须用 waitUntil 包裹，不要在跳转前 await（否则热门短链 P99 会被 D1 拖慢）。
 async function logAccess(c: Context<{ Bindings: Env }>, linkId: number): Promise<void> {
   try {
     const cf = c.req.raw.cf as { country?: string; region?: string; city?: string } | undefined;
     const ip = getRequestIP(c.req.raw);
     const ip_hash = await hashIP(ip, 'access-salt');
+    const now = Math.floor(Date.now() / 1000);
+
+    // 命中 idx_access_logs_short_link_id，单短链范围扫描，代价可控
+    const seen = await c.env.DB.prepare(
+      'SELECT 1 AS hit FROM access_logs WHERE short_link_id = ? AND ip_hash = ? AND timestamp >= ? LIMIT 1'
+    )
+      .bind(linkId, ip_hash, now - CLICK_DEDUPE_WINDOW)
+      .first<{ hit: number }>();
+    if (seen) return;
+
     const ua = c.req.header('User-Agent') || null;
     const referer = c.req.header('Referer') || null;
 
-    c.executionCtx.waitUntil(
-      c.env.DB.batch([
-        c.env.DB.prepare(
-          'INSERT INTO access_logs (short_link_id, ip, ip_hash, country, region, city, user_agent, referer) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-        ).bind(linkId, ip, ip_hash, cf?.country || null, cf?.region || null, cf?.city || null, ua, referer),
-        c.env.DB.prepare('UPDATE short_links SET click_count = click_count + 1 WHERE id = ?').bind(linkId),
-      ])
-    );
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        'INSERT INTO access_logs (short_link_id, ip, ip_hash, country, region, city, user_agent, referer) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      ).bind(linkId, ip, ip_hash, cf?.country || null, cf?.region || null, cf?.city || null, ua, referer),
+      c.env.DB.prepare('UPDATE short_links SET click_count = click_count + 1 WHERE id = ?').bind(linkId),
+    ]);
   } catch {
     // 日志记录失败不影响跳转
   }
@@ -356,6 +429,15 @@ redirect.get('/:code', async (c) => {
   if (!link) {
     // 交由前端 404 页面渲染，保持 404 状态码
     return spaPage(c, 404);
+  }
+
+  // 下线墓碑优先于缓存值：驳回 / 停用 / 删除 / 域名停用后，KV 里的旧行（以及边缘
+  // cacheTtl 缓存住的响应）最多还会存活 60s，这里先读墓碑，命中就直接给提示页，
+  // 不再采信缓存里的旧状态，也绝不 302。
+  // 墓碑按 (短码 + 域名 id) 读，与写入侧同一套 key（见 cache.ts linkTombstoneKey）。
+  const tombstone = await getLinkTombstone(c.env, code, link.domain_id);
+  if (tombstone) {
+    return tombstoneResponse(c, tombstone);
   }
 
   // 审核状态 / 停用 / 过期检查（与密码校验接口共用同一套规则）
@@ -419,8 +501,8 @@ redirect.get('/:code', async (c) => {
     return noticePage('短链配置异常', '该短链的目标地址无效，请联系管理员处理', 500);
   }
 
-  // 记录访问日志（异步不阻塞跳转）
-  await logAccess(c, link.id);
+  // 记录访问日志（异步不阻塞跳转：交给 waitUntil，不在关键路径上 await）
+  c.executionCtx.waitUntil(logAccess(c, link.id));
 
   // 执行跳转（302）
   return Response.redirect(link.target_url, link.redirect_type || 302);
@@ -445,6 +527,20 @@ redirect.post('/:code/verify-password', async (c) => {
   if (!link || !link.password) {
     return new Response(JSON.stringify({ error: '短链不存在或无需密码' }), {
       status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  // 下线墓碑：与正常跳转同一优先级，密码正确也不放行
+  // （否则「已停用但缓存里还是可访问」的短链能通过密码接口把目标地址取回来）
+  const tombstone = await getLinkTombstone(c.env, code, link.domain_id);
+  if (tombstone) {
+    const notice = TOMBSTONE_NOTICE[tombstone.reason];
+    const message = tombstone.reason === 'rejected' && tombstone.note
+      ? `原因：${tombstone.note}`
+      : notice.message;
+    return new Response(JSON.stringify({ error: message, code: 'LINK_UNAVAILABLE' }), {
+      status: notice.status,
       headers: { 'Content-Type': 'application/json' },
     });
   }
@@ -488,8 +584,8 @@ redirect.post('/:code/verify-password', async (c) => {
     });
   }
 
-  // 密码校验通过后视为一次有效访问，与直接跳转保持一致的统计口径
-  await logAccess(c, link.id);
+  // 密码校验通过后视为一次有效访问，与直接跳转保持一致的统计口径（同样异步、同样去重）
+  c.executionCtx.waitUntil(logAccess(c, link.id));
 
   return new Response(JSON.stringify({ redirect_url: link.target_url, redirect_type: link.redirect_type }), {
     status: 200,

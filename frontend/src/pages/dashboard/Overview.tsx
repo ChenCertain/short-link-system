@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   Area,
@@ -49,26 +49,28 @@ export default function Overview() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
-  useEffect(() => {
-    let cancelled = false
+  const load = useCallback(async () => {
+    setLoading(true)
     setError('')
-    Promise.all([statsApi.overview(), statsApi.trend(days), linksApi.list({ pageSize: 5 })])
-      .then(([s, t, l]) => {
-        if (cancelled) return
-        setStats(s)
-        setTrend(t.trend)
-        setLinks(l.links)
-      })
-      .catch((err: Error) => {
-        if (!cancelled) setError(err.message)
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => {
-      cancelled = true
+    try {
+      const [s, t, l] = await Promise.all([
+        statsApi.overview(),
+        statsApi.trend(days),
+        linksApi.list({ pageSize: 5 }),
+      ])
+      setStats(s)
+      setTrend(t.trend)
+      setLinks(l.links)
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setLoading(false)
     }
   }, [days])
+
+  useEffect(() => {
+    void load()
+  }, [load])
 
   if (loading && !stats) return <LoadingBlock />
 
@@ -84,6 +86,15 @@ export default function Overview() {
 
   return (
     <div className="space-y-6">
+      {/* 已有数据时刷新失败：显示可重试错误条，而不是静默沿用上一次的数据 */}
+      {error && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-700 dark:border-amber-900/60 dark:bg-amber-900/20 dark:text-amber-200">
+          <span>数据刷新失败：{error}</span>
+          <Button variant="outline" size="sm" onClick={() => void load()}>
+            重试
+          </Button>
+        </div>
+      )}
       <div>
         <h1 className="text-xl font-semibold text-gray-900 dark:text-gray-100">概览</h1>
         <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
