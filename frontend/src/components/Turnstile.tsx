@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 interface TurnstileProps {
   siteKey?: string
@@ -17,32 +17,47 @@ function loadTurnstileScript(): Promise<void> {
   if (scriptPromise) return scriptPromise
 
   scriptPromise = new Promise<void>((resolve, reject) => {
-    const existing = document.querySelector<HTMLScriptElement>('script[data-turnstile]')
-    if (existing) {
-      existing.addEventListener('load', () => resolve())
-      existing.addEventListener('error', () => reject(new Error('Turnstile script load failed')))
-      return
-    }
     const script = document.createElement('script')
     script.src = SCRIPT_SRC
     script.async = true
     script.defer = true
     script.dataset.turnstile = '1'
-    script.onload = () => resolve()
-    script.onerror = () => reject(new Error('Turnstile script load failed'))
+    const fail = () => {
+      window.clearTimeout(timer)
+      script.remove()
+      reject(new Error('Turnstile script load failed'))
+    }
+    const timer = window.setTimeout(fail, 15000)
+    script.onload = () => {
+      window.clearTimeout(timer)
+      if (window.turnstile) resolve()
+      else fail()
+    }
+    script.onerror = fail
     document.head.appendChild(script)
+  }).catch((err) => {
+    scriptPromise = null
+    throw err
   })
 
   return scriptPromise
 }
 
 export function Turnstile({ siteKey, onToken, onExpire, resetKey, theme = 'auto' }: TurnstileProps) {
+  const [failed, setFailed] = useState(false)
+  const [attempt, setAttempt] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
   const widgetIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (!siteKey) return
     let cancelled = false
+    setFailed(false)
+    const fail = () => {
+      if (cancelled) return
+      onToken('')
+      setFailed(true)
+    }
 
     const render = () => {
       if (cancelled || !containerRef.current || !window.turnstile) return
@@ -61,21 +76,26 @@ export function Turnstile({ siteKey, onToken, onExpire, resetKey, theme = 'auto'
           sitekey: siteKey,
           theme,
           language: 'zh-cn',
-          callback: (token: string) => onToken(token),
+          callback: (token: string) => {
+            if (cancelled) return
+            setFailed(false)
+            onToken(token)
+          },
           'expired-callback': () => {
             onToken('')
             onExpire?.()
           },
-          'error-callback': () => onToken(''),
+          'error-callback': fail,
         })
       } catch (err) {
+        fail()
         console.error('Turnstile render failed', err)
       }
     }
 
     loadTurnstileScript()
       .then(render)
-      .catch((err) => console.error('Turnstile unavailable', err))
+      .catch(fail)
 
     return () => {
       cancelled = true
@@ -89,9 +109,19 @@ export function Turnstile({ siteKey, onToken, onExpire, resetKey, theme = 'auto'
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [siteKey, resetKey, theme])
+  }, [siteKey, resetKey, theme, attempt])
 
   if (!siteKey) return null
 
-  return <div ref={containerRef} className="cf-turnstile flex justify-center" />
+  return (
+    <div className="min-h-[65px]">
+      <div ref={containerRef} className="flex justify-center" />
+      {failed && (
+        <div role="alert" className="text-center text-sm text-red-600 dark:text-red-400">
+          人机验证加载失败
+          <button type="button" className="ml-3 underline" onClick={() => setAttempt((n) => n + 1)}>重试</button>
+        </div>
+      )}
+    </div>
+  )
 }

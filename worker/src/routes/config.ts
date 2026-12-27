@@ -9,17 +9,15 @@ const config = new Hono<{ Bindings: Env; Variables: { user: JWTPayload } }>();
 
 // 公开配置（不需要登录）
 config.get('/public', async (c) => {
-  const [siteName, defaultRedirectType] = await Promise.all([
-    c.env.DB.prepare("SELECT value FROM system_config WHERE key = 'site_name'").first<{ value: string }>(),
-    c.env.DB.prepare("SELECT value FROM system_config WHERE key = 'default_redirect_type'")
-      .first<{ value: string }>()
-      .catch(() => null),
-  ]);
+  const rows = await c.env.DB.prepare(
+    "SELECT key, value FROM system_config WHERE key IN ('default_redirect_type', 'site_name')"
+  ).all<{ key: string; value: string }>();
+  const values = new Map(rows.results.map(({ key, value }) => [key, value]));
   // 占位符或空值时不返回 Site Key，前端会自动不渲染人机验证
   const siteKey = (c.env.TURNSTILE_SITE_KEY || '').trim();
   return jsonResponse({
-    site_name: siteName?.value || '短链管理系统',
-    default_redirect_type: defaultRedirectType?.value === '301' ? '301' : '302',
+    site_name: values.get('site_name') || '短链管理系统',
+    default_redirect_type: values.get('default_redirect_type') === '301' ? '301' : '302',
     turnstile_site_key: siteKey.startsWith('REPLACE_WITH') ? '' : siteKey,
   });
 });

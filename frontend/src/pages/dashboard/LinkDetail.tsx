@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useLocation, useParams } from 'react-router-dom'
 import {
   Bar,
   BarChart,
@@ -29,6 +29,8 @@ function shortUrl(domain: string | null | undefined, code: string) {
 
 export default function LinkDetail() {
   const { id } = useParams()
+  const from = useLocation().state?.from
+  const back = typeof from === 'string' && from.startsWith('/dashboard/links?') ? from : '/dashboard/links'
   const linkId = Number(id)
   const { show } = useToast()
 
@@ -70,7 +72,7 @@ export default function LinkDetail() {
     return (
       <div className="space-y-4">
         <Link
-          to="/dashboard/links"
+          to={back}
           className="inline-flex items-center gap-1.5 text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400"
         >
           <ArrowLeft className="h-4 w-4" />
@@ -92,7 +94,7 @@ export default function LinkDetail() {
   return (
     <div className="space-y-5">
       <Link
-        to="/dashboard/links"
+        to={back}
         className="inline-flex items-center gap-1.5 text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400"
       >
         <ArrowLeft className="h-4 w-4" />

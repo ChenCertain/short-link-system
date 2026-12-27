@@ -36,7 +36,7 @@ export function ConfirmDialog({
       title={title}
       footer={
         <>
-          <Button variant="outline" onClick={onCancel}>
+          <Button variant="outline" disabled={loading} onClick={onCancel}>
             取消
           </Button>
           <Button variant={variant} loading={loading} onClick={onConfirm}>

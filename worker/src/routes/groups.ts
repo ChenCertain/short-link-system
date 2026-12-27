@@ -55,7 +55,7 @@ groups.get('/', async (c) => {
   const allGroups = await c.env.DB.prepare(
     `SELECT pg.*, u.email as created_by_email,
       (SELECT COUNT(*) FROM user_group_relations WHERE group_id = pg.id) as member_count,
-      (SELECT COUNT(*) FROM short_links WHERE group_id = pg.id) as link_count
+      (SELECT COUNT(*) FROM live_links WHERE group_id = pg.id) as link_count
      FROM project_groups pg
      JOIN users u ON pg.created_by = u.id
      ORDER BY COALESCE(pg.parent_id, 0) ASC, pg.created_at ASC`
@@ -174,7 +174,7 @@ groups.get('/:id', async (c) => {
   const membersSql = `SELECT u.id, u.email, u.name, u.role, u.status, u.last_login_ip, u.last_login_at,
       ugr.role as group_role, ugr.created_at as joined_at,
       ugr.permissions as permissions_override, ugr.permissions_updated_at,
-      (SELECT COUNT(*) FROM short_links WHERE created_by = u.id AND group_id = ugr.group_id) AS link_count
+      (SELECT COUNT(*) FROM live_links WHERE created_by = u.id AND group_id = ugr.group_id) AS link_count
      FROM user_group_relations ugr
      JOIN users u ON ugr.user_id = u.id
      WHERE ugr.group_id = ?
@@ -240,8 +240,8 @@ groups.get('/:id', async (c) => {
   const canViewGroupLinks = isSuperAdmin || permissions['link.view.group'] === true;
   const linkTotalRow = await c.env.DB.prepare(
     canViewGroupLinks
-      ? 'SELECT COUNT(*) as total FROM short_links WHERE group_id = ?'
-      : 'SELECT COUNT(*) as total FROM short_links WHERE group_id = ? AND created_by = ?'
+      ? 'SELECT COUNT(*) as total FROM live_links WHERE group_id = ?'
+      : 'SELECT COUNT(*) as total FROM live_links WHERE group_id = ? AND created_by = ?'
   )
     .bind(...(canViewGroupLinks ? [groupId] : [groupId, currentUser.user_id]))
     .first<{ total: number }>();
@@ -257,7 +257,7 @@ groups.get('/:id', async (c) => {
       sl.click_count, sl.created_at, sl.updated_at, sl.review_status, sl.review_note,
       sl.review_group_id, d.domain as domain_name,
       u.name as creator_name, u.email as creator_email
-     FROM short_links sl
+     FROM live_links sl
      LEFT JOIN domains d ON sl.domain_id = d.id
      LEFT JOIN users u ON sl.created_by = u.id
      WHERE sl.group_id = ?${linksScopeFilter}
@@ -546,7 +546,7 @@ groups.delete('/:id', async (c) => {
     .bind(groupId)
     .first<{ count: number }>();
   if (linkCount && linkCount.count > 0) {
-    return jsonResponse({ error: `组内还有 ${linkCount.count} 条短链，请先转移或删除后再删除项目组` }, 400);
+    return jsonResponse({ error: `组内还有 ${linkCount.count} 条短链（含回收站），请先转移或彻底删除` }, 400);
   }
 
   await c.env.DB.prepare('DELETE FROM project_groups WHERE id = ?').bind(groupId).run();
@@ -978,7 +978,7 @@ groups.get('/:id/members/:userId/overview', async (c) => {
       `SELECT COUNT(*) as total,
         SUM(CASE WHEN sl.status = 'active' THEN 1 ELSE 0 END) as active,
         SUM(sl.click_count) as clicks
-       FROM short_links sl
+       FROM live_links sl
        JOIN project_groups pg ON sl.group_id = pg.id
        WHERE sl.created_by = ?${scopeFilter}`
     ).bind(userId, ...chunk).first<{ total: number; active: number; clicks: number }>();
@@ -989,7 +989,7 @@ groups.get('/:id/members/:userId/overview', async (c) => {
     const links = await c.env.DB.prepare(
       `SELECT sl.id, sl.short_code, sl.target_url, sl.name, sl.status, sl.click_count, sl.created_at,
         sl.group_id, d.domain as domain_name, pg.name as group_name
-       FROM short_links sl
+       FROM live_links sl
        JOIN project_groups pg ON sl.group_id = pg.id
        LEFT JOIN domains d ON sl.domain_id = d.id
        WHERE sl.created_by = ?${scopeFilter}

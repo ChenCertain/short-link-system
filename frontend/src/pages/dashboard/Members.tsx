@@ -982,7 +982,7 @@ export default function Members() {
       >
         <div className="space-y-3">
           <p className="text-xs text-gray-500 dark:text-gray-400">
-            {linkMember?.email} · 共 {memberLinksTotal} 条短链（可修改归属项目组、目标链接、状态；删除不可恢复）
+            {linkMember?.email} · 共 {memberLinksTotal} 条短链（可修改归属项目组、目标链接、状态；删除后保留 30 天）
           </p>
           {memberLinksLoading ? (
             <div className="flex items-center justify-center py-8 text-gray-400">
@@ -1128,7 +1128,7 @@ export default function Members() {
           」吗？
         </p>
         <p className="mt-2 text-sm text-red-600 dark:text-red-400">
-          删除后短链立即失效，访问数据将一并清除，操作不可恢复。
+          删除后短链停止跳转，可在短链管理的回收站中恢复，保留 30 天。
         </p>
       </Modal>
     </div>

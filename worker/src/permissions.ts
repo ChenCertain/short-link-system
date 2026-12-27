@@ -384,7 +384,7 @@ async function isDomainBoundInChain(db: D1Database, domainId: number, chainIds: 
 }
 
 /**
- * 读取指定组集合内的成员关联（迁移 0007 未执行、缺 permissions 列时降级为无覆盖项）。
+ * 读取指定组集合内的成员关联，权限覆盖项必须与成员关系一同读取。
  * 传入 userId 时只取该用户的关联，避免把大组的全部关系搬进内存。
  */
 async function loadGroupRelations(
@@ -398,25 +398,14 @@ async function loadGroupRelations(
     const placeholders = chunk.map(() => '?').join(',');
     const userFilter = userId === undefined ? '' : ' AND user_id = ?';
     const params: number[] = userId === undefined ? [...chunk] : [...chunk, userId];
-    try {
-      const rows = await db
-        .prepare(
-          `SELECT user_id, group_id, role, permissions FROM user_group_relations
-           WHERE group_id IN (${placeholders})${userFilter}`,
-        )
-        .bind(...params)
-        .all<GroupRelation>();
-      result.push(...rows.results);
-    } catch {
-      const rows = await db
-        .prepare(
-          `SELECT user_id, group_id, role FROM user_group_relations
-           WHERE group_id IN (${placeholders})${userFilter}`,
-        )
-        .bind(...params)
-        .all<{ user_id: number; group_id: number; role: 'admin' | 'member' }>();
-      result.push(...rows.results.map((row) => ({ ...row, permissions: null })));
-    }
+    const rows = await db
+      .prepare(
+        `SELECT user_id, group_id, role, permissions FROM user_group_relations
+         WHERE group_id IN (${placeholders})${userFilter}`,
+      )
+      .bind(...params)
+      .all<GroupRelation>();
+    result.push(...rows.results);
   }
   return result;
 }
@@ -617,20 +606,10 @@ export async function filterGroupsWithPermission(
 
 /** 用户全局权限（超级管理员全开） */
 export async function getGlobalPermissions(db: D1Database, userId: number): Promise<Record<string, boolean>> {
-  let user: { role: string; permissions: string | null } | null = null;
-  try {
-    user = await db
-      .prepare('SELECT role, permissions FROM users WHERE id = ?')
-      .bind(userId)
-      .first<{ role: string; permissions: string | null }>();
-  } catch {
-    // 迁移未执行（缺少 permissions 列）时降级为无全局权限
-    const basic = await db
-      .prepare('SELECT role FROM users WHERE id = ?')
-      .bind(userId)
-      .first<{ role: string }>();
-    user = basic ? { role: basic.role, permissions: null } : null;
-  }
+  const user = await db
+    .prepare('SELECT role, permissions FROM users WHERE id = ?')
+    .bind(userId)
+    .first<{ role: string; permissions: string | null }>();
   if (!user) return buildPermissionMap(GLOBAL_PERMISSION_KEYS, [], {});
   if (user.role === 'super_admin') {
     return buildPermissionMap(GLOBAL_PERMISSION_KEYS, GLOBAL_PERMISSION_KEYS, {});

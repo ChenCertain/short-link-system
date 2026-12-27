@@ -18,6 +18,7 @@ import stats from './routes/stats';
 import config from './routes/config';
 import audit from './routes/audit';
 import redirect from './routes/redirect';
+import { purgeExpired } from './routes/library';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -43,6 +44,13 @@ app.use('*', async (c, next) => {
   return app.fetch(new Request(url.toString(), init), c.env, c.executionCtx);
 });
 
+// 在路由处理完成后统一覆盖，包括身份验证失败、异常响应和预检请求。
+// 静态资源、SPA 和短链跳转保留各自的缓存策略。
+app.use('/api/*', async (c, next) => {
+  await next();
+  c.header('Cache-Control', 'no-store');
+});
+
 // ========== CORS 中间件 ==========
 // 默认同源部署，不放开跨域；如需跨域调用，配置 CORS_ALLOWED_ORIGINS（逗号分隔的来源，精确匹配）
 app.use('*', async (c, next) => {
@@ -61,6 +69,33 @@ app.use('*', async (c, next) => {
 
   if (c.req.method === 'OPTIONS') {
     return c.body(null, 204);
+  }
+  await next();
+});
+
+// D1 既可用 Wrangler 迁移也可用控制台手动建表，直接校验必需字段。
+// LIMIT 0 仅解析结构。按绑定短暂记住成功时间，不跨请求复用异步任务或缓存失败。
+const checkedUntil = new WeakMap<D1Database, number>();
+app.use('/api/*', async (c, next) => {
+  if (c.req.path === '/api/config/public') return next();
+  const db = c.env.DB;
+  if (c.req.path === '/api/health' || (checkedUntil.get(db) ?? 0) <= Date.now()) {
+    try {
+      await db.prepare(
+        'SELECT u.token_version, u.is_root, u.permissions, g.permissions, v.user_id, v.attempts, ' +
+        'r.bucket_key, r.count, r.window_start, r.updated_at ' +
+        'FROM users u, user_group_relations g, verification_codes v, rate_limits r LIMIT 0'
+      ).all();
+      checkedUntil.set(db, Date.now() + 60_000);
+    } catch (error) {
+      checkedUntil.delete(db);
+      const missing = /no such (table|column)/i.test(String(error));
+      console.error('[security] D1 schema check failed', missing ? 'missing required migration' : 'database unavailable');
+      return c.json({
+        code: missing ? 'SECURITY_SCHEMA_REQUIRED' : 'DATABASE_UNAVAILABLE',
+        error: missing ? '数据库安全迁移未完成，请联系管理员' : '数据库暂时不可用，请稍后重试',
+      }, 503);
+    }
   }
   await next();
 });
@@ -116,4 +151,9 @@ app.all('*', async (c) => {
   return serveStatic(c);
 });
 
-export default app;
+export default {
+  fetch: app.fetch,
+  async scheduled(_event: ScheduledController, env: Env) {
+    await purgeExpired(env.DB);
+  },
+};

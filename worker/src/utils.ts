@@ -336,15 +336,13 @@ export function redactAuditDetail(detail: string | null | undefined): string | n
 }
 
 // ========== 邮箱验证码（迁移 0012：user_id 绑定 + attempts 次数）==========
-// 迁移 0012 未执行时全部降级为原行为（只按邮箱匹配、不记次数），与其余迁移的兼容策略一致。
+// 账号绑定和错误次数均为必需字段，数据库异常时中止验证。
 
 export interface VerificationCodeRecord {
   id: number;
   code: string;
   attempts: number;
 }
-
-const NO_SUCH_COLUMN = /no such column/i;
 
 /**
  * 写入验证码。`userId` 为申请该验证码的账号；`null` 表示不绑定账号
@@ -355,20 +353,9 @@ export async function insertVerificationCode(
   params: { email: string; code: string; purpose: string; expiresAt: number; userId?: number | null },
 ): Promise<void> {
   const { email, code, purpose, expiresAt, userId } = params;
-  try {
-    await db
-      .prepare(
-        'INSERT INTO verification_codes (email, code, purpose, expires_at, user_id) VALUES (?, ?, ?, ?, ?)',
-      )
-      .bind(email, code, purpose, expiresAt, userId ?? null)
-      .run();
-  } catch (err) {
-    if (!NO_SUCH_COLUMN.test(String(err))) throw err;
-    await db
-      .prepare('INSERT INTO verification_codes (email, code, purpose, expires_at) VALUES (?, ?, ?, ?)')
-      .bind(email, code, purpose, expiresAt)
-      .run();
-  }
+  await db.prepare(
+    'INSERT INTO verification_codes (email, code, purpose, expires_at, user_id) VALUES (?, ?, ?, ?, ?)',
+  ).bind(email, code, purpose, expiresAt, userId ?? null).run();
 }
 
 /**
@@ -388,25 +375,7 @@ export async function findVerificationCode(
   const withBinding = `SELECT id, code, attempts ${base} AND ${userId === null || userId === undefined ? 'user_id IS NULL' : 'user_id = ?'} ${order}`;
   const bindingArgs: (string | number)[] =
     userId === null || userId === undefined ? [email, purpose, now] : [email, purpose, now, userId];
-  try {
-    return await db.prepare(withBinding).bind(...bindingArgs).first<VerificationCodeRecord>();
-  } catch (err) {
-    if (!NO_SUCH_COLUMN.test(String(err))) throw err;
-  }
-
-  // 降级 1：迁移 0012 未执行（无 user_id 列），仍可读 attempts
-  const plain = `SELECT id, code, attempts ${base} ${order}`;
-  try {
-    return await db.prepare(plain).bind(email, purpose, now).first<VerificationCodeRecord>();
-  } catch (err) {
-    if (!NO_SUCH_COLUMN.test(String(err))) throw err;
-  }
-
-  // 降级 2：0012 之前的老库，两列都没有
-  return db
-    .prepare(`SELECT id, code, 0 AS attempts ${base} ${order}`)
-    .bind(email, purpose, now)
-    .first<VerificationCodeRecord>();
+  return db.prepare(withBinding).bind(...bindingArgs).first<VerificationCodeRecord>();
 }
 
 /** 原子消费验证码：并发提交同一个码时只有一次返回 true */
@@ -427,31 +396,9 @@ export async function recordVerificationFailure(
   id: number,
   maxAttempts: number = 5,
 ): Promise<void> {
-  try {
-    await db
-      .prepare(
-        'UPDATE verification_codes SET attempts = attempts + 1, used = CASE WHEN attempts + 1 >= ? THEN 1 ELSE used END WHERE id = ?',
-      )
-      .bind(maxAttempts, id)
-      .run();
-  } catch (err) {
-    // 迁移 0012 未执行时降级：仅靠 IP 维度限流兜底
-    if (!NO_SUCH_COLUMN.test(String(err))) throw err;
-  }
-}
-
-// ========== 令牌吊销 ==========
-
-/**
- * 令牌版本 +1：改口令 / 管理员重置口令后调用，旧 JWT 在下一次请求即被 authMiddleware 拒绝
- * （审计 C-3）。迁移 0012 未执行时列不存在，降级为「旧令牌仍在有效期内可用」。
- */
-export async function bumpTokenVersion(db: D1Database, userId: number): Promise<void> {
-  try {
-    await db.prepare('UPDATE users SET token_version = token_version + 1 WHERE id = ?').bind(userId).run();
-  } catch (err) {
-    if (!NO_SUCH_COLUMN.test(String(err))) throw err;
-  }
+  await db.prepare(
+    'UPDATE verification_codes SET attempts = attempts + 1, used = CASE WHEN attempts + 1 >= ? THEN 1 ELSE used END WHERE id = ?',
+  ).bind(maxAttempts, id).run();
 }
 
 // 获取请求 IP

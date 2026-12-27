@@ -76,7 +76,21 @@ export interface Domain {
   added_by_email?: string
 }
 
+export interface LinkTag {
+  id: number
+  name: string
+  color: 'blue' | 'green' | 'amber' | 'rose' | 'violet' | 'gray'
+}
+
+export type LinkAction = 'enable' | 'disable' | 'trash' | 'restore' | 'purge' | 'expiry' |
+  'pin' | 'favorite' | 'recent' | 'tag'
+
 export interface ShortLink {
+  deleted_at?: number | null
+  pinned?: number
+  favorite?: number
+  last_used?: number | null
+  tag_ids?: number[]
   id: number
   short_code: string
   target_url: string

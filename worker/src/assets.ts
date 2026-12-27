@@ -132,7 +132,7 @@ function isHtmlLike(pathname: string): boolean {
 }
 
 function withCacheHeaders(pathname: string, response: Response): Response {
-  if (response.status !== 200) return response;
+  if (response.status !== 200 && response.status !== 304) return response;
   const headers = new Headers(response.headers);
   if (pathname.startsWith('/assets/')) {
     headers.set('Cache-Control', IMMUTABLE);
@@ -152,13 +152,14 @@ function withCacheHeaders(pathname: string, response: Response): Response {
 }
 
 /** 读取前端入口 HTML（复用当前请求的域名，仅替换路径） */
-export async function fetchIndexHtml(env: Env, requestUrl?: string): Promise<Response> {
+export async function fetchIndexHtml(env: Env, requestUrl?: string, requestHeaders?: Headers): Promise<Response> {
   const url = new URL(requestUrl || 'https://assets.local/');
-  url.pathname = '/index.html';
+  url.pathname = '/';
   url.search = '';
-  const html = await env.ASSETS.fetch(
-    new Request(url.toString(), { headers: { Accept: 'text/html' } })
-  );
+  const headers = new Headers({ Accept: 'text/html' });
+  const etag = requestHeaders?.get('If-None-Match');
+  if (etag) headers.set('If-None-Match', etag);
+  const html = await env.ASSETS.fetch(new Request(url.toString(), { headers }));
   return withCacheHeaders('/index.html', html);
 }
 
@@ -171,13 +172,16 @@ export async function serveStatic(c: Context<{ Bindings: Env }>): Promise<Respon
   }
 
   const { pathname } = new URL(c.req.url);
+  // 前端路由直接取入口，避免深链接先请求一次不存在的文件。
+  if (/^\/(?:login|init|dashboard(?:\/.*)?)$/.test(pathname) && isHtmlLike(pathname)) {
+    return fetchIndexHtml(c.env, c.req.url, c.req.raw.headers);
+  }
   const response = await c.env.ASSETS.fetch(c.req.raw);
 
   const accept = c.req.header('Accept') || '';
-  const isNavigation = c.req.method === 'GET' || c.req.method === 'HEAD';
-  if (response.status === 404 && isNavigation && accept.includes('text/html')) {
-    const html = await fetchIndexHtml(c.env, c.req.url);
-    if (html.status === 200) return html;
+  if (response.status === 404 && isHtmlLike(pathname) && accept.includes('text/html')) {
+    const html = await fetchIndexHtml(c.env, c.req.url, c.req.raw.headers);
+    if (html.status === 200 || html.status === 304) return html;
   }
 
   return withCacheHeaders(pathname, response);

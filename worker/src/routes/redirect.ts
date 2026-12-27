@@ -13,14 +13,7 @@ import {
   passwordPageCsp,
   generateCspNonce,
 } from '../assets';
-import {
-  LINK_CACHE_EDGE_TTL,
-  LINK_CACHE_TTL,
-  linkCacheKey,
-  getLinkTombstone,
-  type LinkTombstone,
-  type LinkTombstoneReason,
-} from '../cache';
+import { uncachedRedirect } from '../cache';
 import { clearRateLimit, getRateLimit, incrementRateLimit } from '../ratelimit';
 
 const redirect = new Hono<{ Bindings: Env }>();
@@ -35,7 +28,7 @@ const PASSWORD_FAIL_WINDOW = 900;
 const CLICK_DEDUPE_WINDOW = 60;
 
 /**
- * 规范化"访问域名"，用于短链解析与缓存 key。
+ * 规范化"访问域名"，用于短链解析。
  * 在 normalizeHost（去协议 / 去路径 / 去端口 / 转小写）之外再剥掉结尾的点：
  * `s.a.com.` 与 `s.a.com` 在 DNS 上是同一个主机，但等值查询会把尾点版本当成
  * "未登记域名"，从而回落到「无域名桶」（domain_id IS NULL）——那等于绕过了
@@ -143,7 +136,7 @@ async function queryLinkForHost(
     .prepare(
       `SELECT sl.id, sl.short_code, sl.target_url, sl.status, sl.redirect_type, sl.password,
               sl.expires_at, sl.review_status, sl.review_note, sl.domain_id, d.domain as domain_name
-       FROM short_links sl
+       FROM live_links sl
        LEFT JOIN domains d ON sl.domain_id = d.id
        WHERE sl.short_code = ?
          AND COALESCE(sl.domain_id, 0) = COALESCE((SELECT id FROM domains WHERE domain = ? LIMIT 1), 0)
@@ -156,55 +149,10 @@ async function queryLinkForHost(
   return row;
 }
 
-type WaitUntilCtx = { waitUntil(promise: Promise<unknown>): void };
-
-/** 读取某短码在指定访问域名下的解析结果：优先走 KV 缓存，未命中再查 D1 并异步回填 */
-async function loadLink(
-  env: Env,
-  code: string,
-  host: string,
-  ctx?: WaitUntilCtx
-): Promise<ShortLinkRow | null> {
-  const key = linkCacheKey(code, host);
-  try {
-    const cached = (await env.KV.get(key, { type: 'json', cacheTtl: LINK_CACHE_EDGE_TTL })) as
-      | ShortLinkRow
-      | null;
-    if (cached) return cached;
-  } catch {
-    // 缓存异常时回退数据库
-  }
-
-  const row = await queryLinkForHost(env.DB, code, host);
-  // 不缓存空结果，避免新建短链后短时间内仍然 404
-  if (row) {
-    const write = env.KV.put(key, JSON.stringify(row), { expirationTtl: LINK_CACHE_TTL }).catch(
-      () => undefined
-    );
-    if (ctx) ctx.waitUntil(write);
-    else await write;
-  }
-  return row;
-}
-
-/**
- * 按短码解析短链：别名在不同域名下严格隔离。
- * 缓存与查询都以「访问域名」为维度：
- * - 访问域名已登记：只查该域名下的短链，查不到即 404；
- * - 访问域名未登记：只查无域名归属（domain_id 为 NULL）的短链。
- * 两种情况互不串通，因此 s.b.com/1 不可能命中 s.a.com/1 的记录。
- * 域名先经 canonicalRequestHost 规范化，带结尾点的写法（s.a.com.）与正式写法等价，
- * 不会退化成"未登记域名"而落到无域名桶。
- */
-async function resolveLinkByCode(
-  env: Env,
-  code: string,
-  host: string,
-  ctx?: WaitUntilCtx
-): Promise<ShortLinkRow | null> {
+// 直接使用域名与短码的唯一索引，删除、停用、改密和恢复不依赖 KV 的同步顺序。
+function resolveLinkByCode(env: Env, code: string, host: string) {
   const target = canonicalRequestHost(host);
-  if (!target) return null;
-  return loadLink(env, code, target, ctx);
+  return target ? queryLinkForHost(env.DB, code, target) : null;
 }
 
 /**
@@ -267,11 +215,11 @@ function passwordPage(status = 401): Response {
     </div>
     <h1>该短链需要密码访问</h1>
     <p class="sub">请输入访问密码后继续</p>
-    <form id="f" autocomplete="off">
+    <form id="f" method="post" autocomplete="off">
       <label for="pwd">访问密码</label>
       <input id="pwd" type="password" name="password" placeholder="请输入密码" autofocus required>
       <button id="btn" type="submit">进入短链</button>
-      <div class="err" id="err"></div>
+      <div class="err" id="err" role="alert"></div>
     </form>
     <div class="code">HTTP ${status}</div>
   </div>
@@ -286,6 +234,8 @@ function passwordPage(status = 401): Response {
       function fail(msg) {
         err.textContent = msg;
         btn.disabled = false;
+        btn.textContent = '进入短链';
+        input.focus();
       }
 
       form.addEventListener('submit', function (e) {
@@ -293,7 +243,9 @@ function passwordPage(status = 401): Response {
         err.textContent = '';
         var pwd = input.value;
         if (!pwd) { fail('请输入密码'); return; }
+        if (btn.disabled) return;
         btn.disabled = true;
+        btn.textContent = '验证中…';
         fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -359,31 +311,6 @@ type LinkAvailabilityState = {
 
 type LinkBlockReason = { title: string; message: string; status: number };
 
-/**
- * 墓碑原因 → 提示页。文案与 getLinkBlockReason() 一一对应，
- * 因此「刚下线」和「缓存过期后」用户看到的是同一个页面，不会出现两套口径。
- */
-const TOMBSTONE_NOTICE: Record<LinkTombstoneReason, LinkBlockReason> = {
-  pending: { title: '短链审核中', message: '该短链正在等待管理员审核，审核通过后即可访问', status: 403 },
-  rejected: { title: '短链未通过审核', message: '该短链未通过管理员审核', status: 403 },
-  disabled: { title: '短链已停用', message: '该短链已被管理员停用，暂时无法访问', status: 403 },
-  deleted: { title: '短链不存在', message: '该短链可能已被删除或从未创建', status: 404 },
-  domain_disabled: { title: '短链已停用', message: '该短链所在域名已停用，暂时无法访问', status: 403 },
-};
-
-/** 命中下线墓碑时的响应（已删除走 SPA 404，其余走与状态门禁同一套提示页） */
-async function tombstoneResponse(
-  c: Context<{ Bindings: Env }>,
-  tombstone: LinkTombstone,
-): Promise<Response> {
-  if (tombstone.reason === 'deleted') return spaPage(c, 404);
-  const notice = TOMBSTONE_NOTICE[tombstone.reason];
-  const message = tombstone.reason === 'rejected' && tombstone.note
-    ? `原因：${tombstone.note}`
-    : notice.message;
-  return noticePage(notice.title, message, notice.status);
-}
-
 // 统一校验短链是否可访问（审核状态 / 停用 / 过期）
 // 跳转页与密码校验接口共用同一套规则，避免通过密码接口绕过状态检查
 async function getLinkBlockReason(env: Env, link: LinkAvailabilityState): Promise<LinkBlockReason | null> {
@@ -400,11 +327,13 @@ async function getLinkBlockReason(env: Env, link: LinkAvailabilityState): Promis
   if (link.status === 'disabled') {
     return { title: '短链已停用', message: '该短链已被管理员停用，暂时无法访问', status: 403 };
   }
-  if (link.expires_at && link.expires_at < Math.floor(Date.now() / 1000)) {
-    await env.DB.prepare("UPDATE short_links SET status = 'expired' WHERE id = ?").bind(link.id).run();
-    return { title: '短链已过期', message: '该短链已超过有效期，无法继续访问', status: 410 };
-  }
-  if (link.status === 'expired') {
+  if (link.status === 'expired' || (link.expires_at != null && link.expires_at < Math.floor(Date.now() / 1000))) {
+    // 条件更新，避免覆盖并发续期。
+    if (link.status === 'active') {
+      await env.DB.prepare(
+        "UPDATE short_links SET status = 'expired' WHERE id = ? AND status = 'active' AND expires_at = ?"
+      ).bind(link.id, link.expires_at).run();
+    }
     return { title: '短链已过期', message: '该短链已超过有效期，无法继续访问', status: 410 };
   }
   return null;
@@ -453,20 +382,11 @@ redirect.get('/:code', async (c) => {
   }
 
   // 查询短链（按访问域名解析，别名在不同域名下互不干扰）
-  const link = await resolveLinkByCode(c.env, code, new URL(c.req.url).host, c.executionCtx);
+  const link = await resolveLinkByCode(c.env, code, new URL(c.req.url).host);
 
   if (!link) {
     // 交由前端 404 页面渲染，保持 404 状态码
     return spaPage(c, 404);
-  }
-
-  // 下线墓碑优先于缓存值：驳回 / 停用 / 删除 / 域名停用后，KV 里的旧行（以及边缘
-  // cacheTtl 缓存住的响应）最多还会存活 60s，这里先读墓碑，命中就直接给提示页，
-  // 不再采信缓存里的旧状态，也绝不 302。
-  // 墓碑按 (短码 + 域名 id) 读，与写入侧同一套 key（见 cache.ts linkTombstoneKey）。
-  const tombstone = await getLinkTombstone(c.env, code, link.domain_id);
-  if (tombstone) {
-    return tombstoneResponse(c, tombstone);
   }
 
   // 审核状态 / 停用 / 过期检查（与密码校验接口共用同一套规则）
@@ -531,10 +451,9 @@ redirect.get('/:code', async (c) => {
   }
 
   // 记录访问日志（异步不阻塞跳转：交给 waitUntil，不在关键路径上 await）
-  c.executionCtx.waitUntil(logAccess(c, link.id));
+  if (c.req.method !== 'HEAD') c.executionCtx.waitUntil(logAccess(c, link.id));
 
-  // 执行跳转（302）
-  return Response.redirect(link.target_url, link.redirect_type || 302);
+  return uncachedRedirect(link.target_url, link.redirect_type);
 });
 
 // 密码验证页面跳转
@@ -551,25 +470,11 @@ redirect.post('/:code/verify-password', async (c) => {
     });
   }
 
-  const link = await resolveLinkByCode(c.env, code, new URL(c.req.url).host, c.executionCtx);
+  const link = await resolveLinkByCode(c.env, code, new URL(c.req.url).host);
 
   if (!link || !link.password) {
     return new Response(JSON.stringify({ error: '短链不存在或无需密码' }), {
       status: 404,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  }
-
-  // 下线墓碑：与正常跳转同一优先级，密码正确也不放行
-  // （否则「已停用但缓存里还是可访问」的短链能通过密码接口把目标地址取回来）
-  const tombstone = await getLinkTombstone(c.env, code, link.domain_id);
-  if (tombstone) {
-    const notice = TOMBSTONE_NOTICE[tombstone.reason];
-    const message = tombstone.reason === 'rejected' && tombstone.note
-      ? `原因：${tombstone.note}`
-      : notice.message;
-    return new Response(JSON.stringify({ error: message, code: 'LINK_UNAVAILABLE' }), {
-      status: notice.status,
       headers: { 'Content-Type': 'application/json' },
     });
   }

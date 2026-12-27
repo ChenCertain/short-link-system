@@ -146,16 +146,13 @@ async function verifyTurnstile(token: string, secret: string): Promise<boolean> 
 
 // ========== 系统初始化状态检查 ==========
 auth.get('/init-status', async (c) => {
-  const result = await c.env.DB.prepare(
-    "SELECT value FROM system_config WHERE key = 'initialized'"
-  ).first<{ value: string }>();
-  const initialized = result?.value === 'true';
-  const siteNameResult = await c.env.DB.prepare(
-    "SELECT value FROM system_config WHERE key = 'site_name'"
-  ).first<{ value: string }>();
+  const rows = await c.env.DB.prepare(
+    "SELECT key, value FROM system_config WHERE key IN ('initialized', 'site_name')"
+  ).all<{ key: string; value: string }>();
+  const values = new Map(rows.results.map(({ key, value }) => [key, value]));
   return jsonResponse({
-    initialized,
-    site_name: siteNameResult?.value || '短链管理系统',
+    initialized: values.get('initialized') === 'true',
+    site_name: values.get('site_name') || '短链管理系统',
     turnstile_site_key: turnstileSiteKey(c.env),
   });
 });
@@ -251,18 +248,10 @@ auth.post('/init', async (c) => {
   const passwordHash = await hashPassword(password);
   let userId: number;
   try {
-    try {
-      const created = await c.env.DB.prepare(
-        'INSERT INTO users (email, password_hash, name, role, status, is_root) VALUES (?, ?, ?, ?, ?, 1)'
-      ).bind(email, passwordHash, name, 'super_admin', 'active').run();
-      userId = Number(created.meta.last_row_id);
-    } catch {
-      // 迁移 0009 未执行时降级
-      const created = await c.env.DB.prepare(
-        'INSERT INTO users (email, password_hash, name, role, status) VALUES (?, ?, ?, ?, ?)'
-      ).bind(email, passwordHash, name, 'super_admin', 'active').run();
-      userId = Number(created.meta.last_row_id);
-    }
+    const created = await c.env.DB.prepare(
+      'INSERT INTO users (email, password_hash, name, role, status, is_root) VALUES (?, ?, ?, ?, ?, 1)'
+    ).bind(email, passwordHash, name, 'super_admin', 'active').run();
+    userId = Number(created.meta.last_row_id);
   } catch (err) {
     // 创建失败时释放初始化标记，避免系统卡在「已初始化但没有管理员」的状态
     await c.env.DB.prepare("UPDATE system_config SET value = 'false' WHERE key = 'initialized'").run().catch(() => undefined);
@@ -470,7 +459,7 @@ auth.post('/verify-login', async (c) => {
 
   // 验证用户
   const user = await c.env.DB.prepare(
-    'SELECT * FROM users WHERE email = ?'
+    'SELECT id, email, password_hash, name, role, status, is_root, token_version FROM users WHERE email = ?'
   ).bind(email).first<{
     id: number;
     email: string;
@@ -479,7 +468,7 @@ auth.post('/verify-login', async (c) => {
     role: string;
     status: string;
     is_root?: number;
-    token_version?: number;
+    token_version: number;
   }>();
 
   if (!user) {
@@ -540,7 +529,7 @@ auth.post('/verify-login', async (c) => {
   // 签发 JWT（历史 project_admin 角色统一按 user 处理；带上当前 token_version 以便改密后失效）
   const role = user.role === 'super_admin' ? 'super_admin' : 'user';
   const token = await signJWT(
-    { user_id: user.id, email: user.email, role, token_version: Number(user.token_version ?? 0) },
+    { user_id: user.id, email: user.email, role, token_version: user.token_version },
     c.env.JWT_SECRET
   );
 
@@ -591,7 +580,7 @@ auth.post('/setup-password', async (c) => {
   if (setupRateLimited) return setupRateLimited;
 
   const user = await c.env.DB.prepare(
-    'SELECT * FROM users WHERE email = ?'
+    'SELECT id, email, password_hash, name, role, status, is_root, token_version FROM users WHERE email = ?'
   ).bind(email).first<{
     id: number;
     email: string;
@@ -600,7 +589,7 @@ auth.post('/setup-password', async (c) => {
     role: string;
     status: string;
     is_root?: number;
-    token_version?: number;
+    token_version: number;
   }>();
 
   if (!user || user.status === 'disabled') {
@@ -644,7 +633,7 @@ auth.post('/setup-password', async (c) => {
 
   const role = user.role === 'super_admin' ? 'super_admin' : 'user';
   const token = await signJWT(
-    { user_id: user.id, email: user.email, role, token_version: Number(user.token_version ?? 0) },
+    { user_id: user.id, email: user.email, role, token_version: user.token_version },
     c.env.JWT_SECRET,
   );
 
@@ -687,23 +676,15 @@ auth.get('/me', async (c) => {
 
   const meSql = `SELECT id, email, name, role, status, require_review, review_by, last_login_at, last_login_ip, created_at, is_root, token_version
      FROM users WHERE id = ?`;
-  let user: { id: number; role: string; status: string; is_root?: number; token_version?: number } | null = null;
-  try {
-    user = await c.env.DB.prepare(meSql)
-      .bind(payload.user_id)
-      .first<{ id: number; role: string; status: string; is_root?: number; token_version?: number }>();
-  } catch {
-    // 迁移 0009 / 0012 未执行时降级
-    user = await c.env.DB.prepare(meSql.replace(', is_root, token_version', ', 0 AS is_root, 0 AS token_version'))
-      .bind(payload.user_id)
-      .first<{ id: number; role: string; status: string; is_root?: number; token_version?: number }>();
-  }
+  const user = await c.env.DB.prepare(meSql)
+    .bind(payload.user_id)
+    .first<{ id: number; role: string; status: string; is_root: number; token_version: number }>();
 
   if (!user) {
     return jsonResponse({ error: '用户不存在' }, 404);
   }
   // 改口令后旧令牌立即失效（与 authMiddleware 保持一致的判定）
-  if (Number(user.token_version ?? 0) !== Number(payload.token_version ?? 0)) {
+  if (user.token_version !== Number(payload.token_version ?? 0)) {
     return jsonResponse({ error: '登录状态已失效，请重新登录', code: 'TOKEN_REVOKED' }, 401);
   }
   if (user.status === 'disabled') {

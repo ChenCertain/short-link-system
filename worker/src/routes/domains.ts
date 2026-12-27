@@ -5,7 +5,6 @@ import type { Env, JWTPayload } from '../types';
 import { jsonResponse, normalizeHost } from '../utils';
 import { authMiddleware, requireRole, logAudit } from '../middleware';
 import { getVisibleGroupIds, isGroupVisibleToUser } from '../permissions';
-import { invalidateLinkCache, setLinkTombstone, clearLinkTombstone } from '../cache';
 
 const domains = new Hono<{ Bindings: Env; Variables: { user: JWTPayload } }>();
 
@@ -213,31 +212,6 @@ domains.put('/:id', requireRole('super_admin'), async (c) => {
     await c.env.DB.prepare('UPDATE domains SET is_default_short_link = 0 WHERE id != ?').bind(domainId).run();
   }
 
-  // 域名停用 / 类型变更会直接影响跳转，必须清掉该域名下所有短链的缓存
-  const affectsRouting = (body.status !== undefined && body.status !== domain.status)
-    || (body.type !== undefined && body.type !== domain.type);
-  if (affectsRouting) {
-    const affected = await c.env.DB.prepare('SELECT short_code FROM short_links WHERE domain_id = ?')
-      .bind(domainId)
-      .all<{ short_code: string }>();
-    if (affected.results.length > 0) {
-      const codes = affected.results.map((row) => row.short_code);
-      c.executionCtx.waitUntil(invalidateLinkCache(c.env, ...codes));
-      // 下线墓碑：停用 / 改成「仅管理」后，边缘缓存里那些"域名仍可用"的旧行
-      // 最多还会活 60s，逐条写墓碑让下一次请求就给出提示页；重新启用时清掉墓碑。
-      const blocksLinks = nextStatus !== 'active' || nextType === 'admin';
-      c.executionCtx.waitUntil(
-        Promise.all(
-          codes.map((code) =>
-            blocksLinks
-              ? setLinkTombstone(c.env, code, domainId, 'domain_disabled')
-              : clearLinkTombstone(c.env, code, domainId)
-          )
-        )
-      );
-    }
-  }
-
   await logAudit(c.env.DB, c.get('user').user_id, 'update_domain', c.req.raw, 'domain', domainId, JSON.stringify(body));
 
   return jsonResponse({ success: true });
@@ -436,7 +410,7 @@ domains.delete('/:id', requireRole('super_admin'), async (c) => {
   const existing = await c.env.DB.prepare('SELECT id FROM domains WHERE id = ?').bind(domainId).first();
   if (!existing) return jsonResponse({ error: '域名不存在' }, 404);
 
-  // 删除前取出受影响的短链（用于清缓存、冲突检测与停用）
+  // 删除前取出受影响的短链（用于冲突检测与停用）
   const affected = await c.env.DB.prepare('SELECT short_code FROM short_links WHERE domain_id = ?')
     .bind(domainId)
     .all<{ short_code: string }>();
@@ -462,7 +436,7 @@ domains.delete('/:id', requireRole('super_admin'), async (c) => {
     const preview = conflicts.slice(0, 10).join('、');
     return jsonResponse({
       error: `该域名下有 ${conflicts.length} 个短码与「无域名」短链同名（${preview}${conflicts.length > 10 ? ' 等' : ''}），`
-        + '直接删除会导致唯一索引冲突。请先删除或改名这些无域名短链后再重试。',
+        + '直接删除会导致唯一索引冲突。请先改名或从回收站彻底删除冲突短链后再重试。',
       code: 'DOMAIN_LINK_CONFLICT',
       conflicts: conflicts.slice(0, 50),
     }, 409);
@@ -482,15 +456,6 @@ domains.delete('/:id', requireRole('super_admin'), async (c) => {
   } catch (err) {
     console.error('[domains] 删除域名失败：', err);
     return jsonResponse({ error: '删除域名失败（短链解绑或域名删除未完成），请稍后重试' }, 409);
-  }
-
-  if (codes.length > 0) {
-    c.executionCtx.waitUntil(invalidateLinkCache(c.env, ...codes));
-    // 下线墓碑：这些短链已被停用并解绑，但边缘缓存里的旧行（domain_id 仍指向刚被删的域名）
-    // 还会被读到。按 (短码, 域名 id) 逐条写墓碑，下一次请求就给出「已停用」提示页。
-    c.executionCtx.waitUntil(
-      Promise.all(codes.map((code) => setLinkTombstone(c.env, code, domainId, 'disabled')))
-    );
   }
 
   await logAudit(

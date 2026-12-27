@@ -97,7 +97,7 @@ members.get('/scope', async (c) => {
       `SELECT ugr.group_id, ugr.role as group_role, ugr.permissions as permissions_override, ugr.created_at as joined_at,
         u.id, u.email, u.name, u.role, u.status, u.last_login_at, u.last_login_ip,
         u.require_review, u.review_by,
-        (SELECT COUNT(*) FROM short_links WHERE created_by = u.id AND group_id = ugr.group_id) AS link_count
+        (SELECT COUNT(*) FROM live_links WHERE created_by = u.id AND group_id = ugr.group_id) AS link_count
        FROM user_group_relations ugr
        JOIN users u ON ugr.user_id = u.id
        WHERE ugr.group_id IN (${placeholders})`,

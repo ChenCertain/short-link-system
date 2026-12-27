@@ -22,18 +22,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true)
 
   const refresh = useCallback(async () => {
-    if (!getToken()) {
+    const token = getToken()
+    if (!token) {
       setUser(null)
       setLoading(false)
       return
     }
     try {
       const { user: me } = await authApi.me()
-      setUser(me)
+      if (getToken() === token) setUser(me)
     } catch (err) {
       // 只有「登录态确实失效」才清令牌；网络抖动 / 5xx 时保留令牌，
       // 否则一次后端抖动就会把用户直接踢下线。
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      if (getToken() === token && err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         clearToken()
         setUser(null)
       }

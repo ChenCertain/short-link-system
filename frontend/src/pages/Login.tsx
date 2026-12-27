@@ -23,6 +23,7 @@ export default function Login() {
   const [code, setCode] = useState('')
   const [turnstileToken, setTurnstileToken] = useState('')
   const [siteKey, setSiteKey] = useState('')
+  const [check, setCheck] = useState<'loading' | 'ready' | 'failed' | 'migration'>('loading')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [countdown, setCountdown] = useState(0)
@@ -35,19 +36,25 @@ export default function Login() {
   }, [user, from, navigate])
 
   useEffect(() => {
+    if (check !== 'loading' || user) return
+    let cancelled = false
     authApi
       .initStatus()
       .then((status) => {
+        if (cancelled) return
         if (!status.initialized) {
           navigate('/init', { replace: true })
           return
         }
         setSiteKey(status.turnstile_site_key)
+        setCheck('ready')
       })
-      .catch(() => {
-        // 忽略：稍后发送时再报错
+      .catch((err) => {
+        if (cancelled) return
+        setCheck(err instanceof ApiError && err.code === 'SECURITY_SCHEMA_REQUIRED' ? 'migration' : 'failed')
       })
-  }, [navigate])
+    return () => { cancelled = true }
+  }, [navigate, check, user])
 
   useEffect(() => {
     if (countdown <= 0) return
@@ -64,6 +71,7 @@ export default function Login() {
       return
     }
     // 未配置 Turnstile 时不渲染组件，也不要求 token
+    if (check !== 'ready') return
     if (siteKey && !turnstileToken) {
       setError('请完成人机验证')
       return
@@ -121,6 +129,7 @@ export default function Login() {
       setError('两次输入的密码不一致')
       return
     }
+    if (check !== 'ready') return
     if (siteKey && !turnstileToken) {
       setError('请完成人机验证')
       return
@@ -252,6 +261,12 @@ export default function Login() {
             <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">{subtitle}</p>
           </div>
 
+          {(check === 'failed' || check === 'migration') && (
+            <div role="alert" className="mb-4 flex items-center justify-between gap-2 text-sm text-red-600 dark:text-red-400">
+              {check === 'migration' ? '数据库安全迁移未完成，请联系管理员' : '登录配置加载失败'}
+              <Button variant="outline" size="sm" onClick={() => setCheck('loading')}>重试</Button>
+            </div>
+          )}
           {step === 'credentials' && (
             <form onSubmit={handleSendCode} className="space-y-4">
               <div>
@@ -281,7 +296,7 @@ export default function Login() {
 
               {error && <ErrorText>{error}</ErrorText>}
 
-              <Button type="submit" className="w-full" loading={loading}>
+              <Button type="submit" className="w-full" loading={loading || check === 'loading'} disabled={check !== 'ready'}>
                 获取邮箱验证码
               </Button>
 
@@ -392,7 +407,7 @@ export default function Login() {
 
               {error && <ErrorText>{error}</ErrorText>}
 
-              <Button type="submit" className="w-full" loading={loading}>
+              <Button type="submit" className="w-full" loading={loading || check === 'loading'} disabled={check !== 'ready'}>
                 获取邮箱验证码
               </Button>
 

@@ -1399,7 +1399,7 @@ export default function Users() {
           」吗？
         </p>
         <p className="mt-2 text-sm text-red-600 dark:text-red-400">
-          删除后短链立即失效，访问数据将一并清除，操作不可恢复。
+          删除后短链停止跳转，可在短链管理的回收站中恢复，保留 30 天。
         </p>
       </Modal>
     </div>

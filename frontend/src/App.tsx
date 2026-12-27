@@ -5,13 +5,18 @@ import { ToastProvider } from '@/components/Toast'
 import { ProtectedRoute } from '@/components/ProtectedRoute'
 import ErrorBoundary from '@/components/ErrorBoundary'
 import Layout from '@/components/Layout'
+import Home from '@/pages/Home'
+import { getToken } from '@/lib/api'
 
-// 页面全部按需加载，显著减小首屏 JS 体积
-const Home = lazy(() => import('@/pages/Home'))
+// 首页直接随入口加载。直接打开短链管理时，页面代码与登录态校验并行下载。
+const loadLinks = () => import('@/pages/dashboard/Links')
+if (/^\/dashboard\/links\/*$/.test(location.pathname) && getToken()) {
+  void loadLinks().catch(() => undefined)
+}
 const Login = lazy(() => import('@/pages/Login'))
 const InitAdmin = lazy(() => import('@/pages/InitAdmin'))
 const Overview = lazy(() => import('@/pages/dashboard/Overview'))
-const Links = lazy(() => import('@/pages/dashboard/Links'))
+const Links = lazy(loadLinks)
 const LinkDetail = lazy(() => import('@/pages/dashboard/LinkDetail'))
 const Groups = lazy(() => import('@/pages/dashboard/Groups'))
 const Members = lazy(() => import('@/pages/dashboard/Members'))

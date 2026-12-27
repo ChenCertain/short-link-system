@@ -12,7 +12,7 @@ import {
   normalizeHost,
 } from '../utils';
 import { authMiddleware, requireRole, logAudit } from '../middleware';
-import { invalidateLinkCache, setLinkTombstone, clearLinkTombstone } from '../cache';
+import { library, RETENTION } from './library';
 import {
   getManagedGroupIds,
   getVisibleGroupIds,
@@ -29,6 +29,8 @@ import {
 } from '../permissions';
 
 const links = new Hono<{ Bindings: Env; Variables: { user: JWTPayload } }>();
+
+links.route('/', library);
 
 // 返回给前端的短链字段：显式列出，避免 SELECT * 把 password 哈希带到接口响应里。
 // status 采用「惰性过期」派生：读取时按 expires_at 计算，不再为了标记过期而执行
@@ -77,61 +79,70 @@ links.get('/', authMiddleware, async (c) => {
   // 单次请求就能让 D1 扫描并丢弃大量行（免鉴权刷请求的放大面）。
   const page = parseIntClamped(c.req.query('page'), 1, 1, 1_000);
   const pageSize = parseIntClamped(c.req.query('pageSize'), 20, 1, 100);
-  const search = c.req.query('search') || '';
+  const search = (c.req.query('search') || '').trim().slice(0, 512);
   const status = c.req.query('status') || '';
   const groupId = c.req.query('groupId');
   const domainId = c.req.query('domainId');
   const creatorId = c.req.query('creatorId');
   const offset = (page - 1) * pageSize;
 
-  // 列表与计数共用同一套 JOIN，保证关键词可以命中创建人、域名
-  const fromClause = `
-    FROM short_links sl
-    LEFT JOIN domains d ON sl.domain_id = d.id
-    LEFT JOIN users u ON sl.created_by = u.id
-    LEFT JOIN project_groups pg ON sl.group_id = pg.id
-  `;
-  let query = `
-    SELECT ${linkPublicColumns(nowSec)}, d.domain as domain_name, u.name as creator_name, u.email as creator_email,
-      pg.name as group_name
-    ${fromClause}
-  `;
-  let countQuery = `SELECT COUNT(*) as total ${fromClause}`;
-  const conditions: string[] = [];
+  const view = c.req.query('view');
+  const trash = view === 'trash';
+  const sort = c.req.query('sort');
+  const review = c.req.query('review');
+  const tag = c.req.query('tag');
+  const uid = currentUser.user_id;
+  const conditions: string[] = [trash ? 'sl.deleted_at > unixepoch() - ' + RETENTION : 'sl.deleted_at IS NULL'];
   const params: (string | number)[] = [];
+  if (view === 'favorites') conditions.push('p.favorite = 1');
+  if (view === 'recent') conditions.push('p.last_used IS NOT NULL');
+  if (review) {
+    conditions.push('sl.review_status = ?');
+    params.push(review);
+  }
+  if (tag) {
+    conditions.push(`sl.id IN (SELECT i.link_id FROM link_tag_items i JOIN link_tags t ON t.id = i.tag_id
+      WHERE t.user_id = ? AND t.id = ?)`);
+    params.push(uid, tag);
+  }
 
   // 记录当前用户可见的项目组（含子组），用于列表过滤
   let visibleGroupIds: number[] = [];
 
   const isSuperAdmin = currentUser.role === 'super_admin';
   let managedIds: number[] = [];
+  let groupPerms: Record<number, Record<string, boolean>> = {};
   if (!isSuperAdmin) {
     // 普通用户 / 项目组管理员：自己创建的 + 具备「查看组内短链」权限的可见组（所在组及子组、管理组及子组）的
-    managedIds = await expandManagedGroupIds(c.env.DB, currentUser.user_id);
-    const allVisibleGroupIds = await getVisibleGroupIds(c.env.DB, currentUser.user_id);
-    // 关闭「查看组内短链」后，组内他人短链不再出现在列表中
-    visibleGroupIds = await filterGroupsWithPermission(
-      c.env.DB,
-      currentUser.user_id,
-      allVisibleGroupIds,
-      'link.view.group',
-    );
-    const groupPlaceholders = visibleGroupIds.length > 0
-      ? ` OR sl.group_id IN (${visibleGroupIds.map(() => '?').join(',')})`
-      : '';
-    conditions.push(`(sl.created_by = ?${groupPlaceholders})`);
-    params.push(currentUser.user_id, ...visibleGroupIds);
+    const [managed, allVisibleGroupIds] = await Promise.all([
+      expandManagedGroupIds(c.env.DB, uid), getVisibleGroupIds(c.env.DB, uid),
+    ]);
+    managedIds = managed;
+    // 同一次权限解析同时供列表过滤与行操作使用。
+    groupPerms = await getGroupPermissionsForGroups(c.env.DB, uid, allVisibleGroupIds);
+    visibleGroupIds = allVisibleGroupIds.filter(id => groupPerms[id]?.['link.view.group']);
+    if (visibleGroupIds.length) {
+      conditions.push('(sl.created_by = ? OR sl.group_id IN (SELECT value FROM json_each(?)))');
+      params.push(uid, JSON.stringify(visibleGroupIds));
+    } else {
+      conditions.push('sl.created_by = ?');
+      params.push(uid);
+    }
   }
   // super_admin 无额外条件
 
+  const defaultList = !trash && !review && !tag && !search && !status && !groupId && !domainId && !creatorId && !sort;
+
   if (search) {
-    // 关键词模糊匹配：短码、别名、名称、目标链接、创建人（姓名/邮箱）、域名
-    const like = `%${search}%`;
-    conditions.push(
-      `(sl.short_code LIKE ? OR sl.custom_alias LIKE ? OR sl.name LIKE ? OR sl.target_url LIKE ?
-        OR u.name LIKE ? OR u.email LIKE ? OR d.domain LIKE ?)`,
-    );
-    params.push(like, like, like, like, like, like, like);
+    // 把 % 和 _ 当普通字符。完整短链地址、标签、项目组也可直接搜索。
+    conditions.push(`(instr(lower(sl.short_code), lower(?)) OR instr(lower(sl.name), lower(?))
+      OR instr(lower(sl.target_url), lower(?)) OR instr(lower(u.name), lower(?))
+      OR instr(lower(u.email), lower(?)) OR instr(lower(d.domain), lower(?))
+      OR instr(lower(pg.name), lower(?)) OR instr(lower(COALESCE(d.domain, ?) || '/' || sl.short_code), lower(?))
+      OR sl.id IN (SELECT i.link_id FROM link_tag_items i JOIN link_tags t ON t.id = i.tag_id
+        WHERE t.user_id = ? AND instr(lower(t.name), lower(?))))`);
+    const shortUrl = search.replace(/^https?:\/\//i, '').replace(/\/+$/, '') || search;
+    params.push(...Array(7).fill(search), new URL(c.req.url).host, shortUrl, uid, search);
   }
 
   if (status) {
@@ -163,8 +174,8 @@ links.get('/', authMiddleware, async (c) => {
       if (allowed.length === 0) {
         return jsonResponse({ links: [], total: 0, page, pageSize });
       }
-      conditions.push(`sl.group_id IN (${allowed.map(() => '?').join(',')})`);
-      params.push(...allowed);
+      conditions.push('sl.group_id IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(allowed));
     }
   }
 
@@ -184,30 +195,38 @@ links.get('/', authMiddleware, async (c) => {
     }
   }
 
-  // 过期状态不再在这里批量落库（原先每个列表请求都执行一次全表 UPDATE，
-  // 属免鉴权之外的写放大面）；改为读取时派生 + 跳转时惰性落库（见 redirect.ts）。
-  const whereClause = conditions.length > 0 ? ' WHERE ' + conditions.join(' AND ') : '';
-  query += whereClause + ' ORDER BY sl.created_at DESC LIMIT ? OFFSET ?';
-  countQuery += whereClause;
-
-  const list = await c.env.DB.prepare(query).bind(...params, pageSize, offset).all();
-  const countResult = await c.env.DB.prepare(countQuery).bind(...params).first<{ total: number }>();
-
-  // 列表里每条短链的编辑 / 删除按钮必须与 PUT /:id、DELETE /:id 的真实校验同口径，
-  // 否则会出现「按钮可见但点下去 403」（或反过来该操作的按钮不显示）。
-  // 组内权限按行逐条 hasGroupPermission() 调用会退化为「行数 × 祖链层数」次串行查询，
-  // 这里对本页出现的组做一次批量解析（语义与 getGroupPermissions 一致）。
-  const listGroupIds = [
-    ...new Set(
-      list.results
-        .map((row) => (row as { group_id: number | null }).group_id)
-        .filter((id): id is number => typeof id === 'number' && id > 0),
-    ),
-  ];
-  const groupPerms: Record<number, Record<string, boolean>> =
-    isSuperAdmin || listGroupIds.length === 0
-      ? {}
-      : await getGroupPermissionsForGroups(c.env.DB, currentUser.user_id, listGroupIds);
+  // 先取当前页的 ID，再补齐展示字段和私人标签。计数跳过不必要的关联。
+  const joins = ' LEFT JOIN domains d ON sl.domain_id = d.id LEFT JOIN users u ON sl.created_by = u.id LEFT JOIN project_groups pg ON sl.group_id = pg.id';
+  const prefs = ' LEFT JOIN link_preferences p ON p.link_id = sl.id AND p.user_id = ?';
+  const where = ' WHERE ' + conditions.join(' AND ');
+  const sortKey = sort === 'clicks' ? 'sl.click_count DESC' :
+    sort === 'expires' ? 'sl.expires_at IS NULL, sl.expires_at ASC' :
+    sort === 'updated' ? 'sl.updated_at DESC' : trash ? 'sl.deleted_at DESC' : 'sl.created_at DESC';
+  const order = view === 'recent' ? 'p.last_used DESC, sl.id DESC'
+    : (trash ? '' : 'COALESCE(p.pinned, 0) DESC, ') + sortKey + ', sl.id DESC';
+  const filteredPrefs = view === 'favorites' || view === 'recent';
+  // 未筛选的首页无需为全部短链关联个人偏好并排序。
+  // 只取最新的 offset + pageSize 条与置顶集合的并集，再统一排序分页。
+  const latest = defaultList && !filteredPrefs;
+  const candidates = latest ? `WITH candidates AS (
+    SELECT id FROM (SELECT sl.id FROM short_links sl${where} ORDER BY sl.created_at DESC, sl.id DESC LIMIT ?)
+    UNION SELECT link_id FROM link_preferences WHERE user_id = ? AND pinned = 1
+  ), ` : 'WITH ';
+  const query = `${candidates}page AS MATERIALIZED (
+      SELECT sl.id, p.pinned, p.favorite, p.last_used
+      FROM short_links sl${latest ? ' JOIN candidates ON sl.id = candidates.id' : ''}${prefs}${search ? joins : ''}${where}
+      ORDER BY ${order} LIMIT ? OFFSET ?
+    )
+    SELECT ${linkPublicColumns(nowSec)}, sl.deleted_at, d.domain AS domain_name, u.name AS creator_name,
+      u.email AS creator_email, pg.name AS group_name, p.pinned, p.favorite, p.last_used,
+      (SELECT json_group_array(t.id) FROM link_tag_items i JOIN link_tags t ON i.tag_id = t.id
+        WHERE i.link_id = sl.id AND t.user_id = ?) AS tag_ids
+    FROM page p JOIN short_links sl ON sl.id = p.id${joins} ORDER BY ${order}`;
+  const countQuery = 'SELECT COUNT(*) AS total FROM short_links sl' + (filteredPrefs ? prefs : '') + (search ? joins : '') + where;
+  const [list, count] = await c.env.DB.batch<Record<string, unknown>>([
+    c.env.DB.prepare(query).bind(...(latest ? [...params, offset + pageSize, uid] : []), uid, ...params, pageSize, offset, uid),
+    c.env.DB.prepare(countQuery).bind(...(filteredPrefs ? [uid] : []), ...params),
+  ]);
 
   // 与 canManageLink() 完全同口径：个人短链仅创建者；组内短链看 own/any 两档权限
   const canByPermission = (
@@ -233,6 +252,7 @@ links.get('/', authMiddleware, async (c) => {
       || (item.group_id !== null && managedIds.includes(item.group_id));
     return {
       ...row,
+      tag_ids: JSON.parse(String(row.tag_ids || '[]')),
       can_manage: canManage,
       can_edit: canByPermission(item, 'update'),
       can_delete: canByPermission(item, 'delete'),
@@ -241,7 +261,7 @@ links.get('/', authMiddleware, async (c) => {
 
   return jsonResponse({
     links: rows,
-    total: countResult?.total || 0,
+    total: Number(count.results[0]?.total ?? 0),
     page,
     pageSize,
   });
@@ -257,56 +277,47 @@ links.get('/filter-options', authMiddleware, async (c) => {
   const readableGroupIds = isSuperAdmin
     ? []
     : await filterGroupsWithPermission(c.env.DB, currentUser.user_id, visibleGroupIds, 'link.view.group');
-  const groupPlaceholders = visibleGroupIds.map(() => '?').join(',');
-  const readablePlaceholders = readableGroupIds.map(() => '?').join(',');
+  const groupPlaceholders = 'SELECT value FROM json_each(?)';
+  const readablePlaceholders = groupPlaceholders;
+  const groupBindings = isSuperAdmin ? [] : [JSON.stringify(visibleGroupIds)];
 
-  // 项目组
-  const groups = isSuperAdmin
-    ? await c.env.DB.prepare('SELECT id, name, parent_id FROM project_groups ORDER BY COALESCE(parent_id, 0), name')
-        .all<{ id: number; name: string; parent_id: number | null }>()
-    : visibleGroupIds.length > 0
-      ? await c.env.DB.prepare(
-          `SELECT id, name, parent_id FROM project_groups WHERE id IN (${groupPlaceholders})
-           ORDER BY COALESCE(parent_id, 0), name`
-        ).bind(...visibleGroupIds).all<{ id: number; name: string; parent_id: number | null }>()
-      : { results: [] as { id: number; name: string; parent_id: number | null }[] };
-
-  // 域名：超管看全部可用短链域名，普通用户只看所在组绑定的域名
-  const domains = isSuperAdmin
-    ? await c.env.DB.prepare(
-        `SELECT DISTINCT d.id, d.domain FROM domains d
+  // 域名范围同 /domains/short-link-domains。无组用户只查询自己的创建人信息和默认设置。
+  const state = c.req.query('view') === 'trash' ? 'sl.deleted_at > unixepoch() - ' + RETENTION : 'sl.deleted_at IS NULL';
+  const creatorScope = isSuperAdmin ? '' : `AND (sl.created_by = ?${readableGroupIds.length ? ` OR sl.group_id IN (${readablePlaceholders})` : ''})`;
+  const statements = [
+    c.env.DB.prepare(
+      `SELECT DISTINCT u.id, u.name, u.email FROM short_links sl
+       JOIN users u ON u.id = sl.created_by
+       WHERE ${state} ${creatorScope}
+       ORDER BY u.name LIMIT 500`
+    ).bind(...(isSuperAdmin ? [] : [currentUser.user_id, ...(readableGroupIds.length ? [JSON.stringify(readableGroupIds)] : [])])),
+    c.env.DB.prepare("SELECT value FROM system_config WHERE key = 'default_redirect_type'"),
+    c.env.DB.prepare('SELECT id, name, color FROM link_tags WHERE user_id = ? ORDER BY name').bind(currentUser.user_id),
+  ];
+  if (isSuperAdmin || visibleGroupIds.length) {
+    statements.push(
+      c.env.DB.prepare(
+        `SELECT id, name, parent_id FROM project_groups
+         ${isSuperAdmin ? '' : `WHERE id IN (${groupPlaceholders})`}
+         ORDER BY COALESCE(parent_id, 0), name`
+      ).bind(...groupBindings),
+      c.env.DB.prepare(
+        `SELECT DISTINCT d.id, d.domain, d.is_default_short_link FROM domains d
+         ${isSuperAdmin ? '' : 'JOIN group_domain_relations gdr ON gdr.domain_id = d.id'}
          WHERE d.type IN ('short_link', 'both') AND d.status = 'active'
+         ${isSuperAdmin ? '' : `AND gdr.group_id IN (${groupPlaceholders})`}
          ORDER BY d.domain`
-      ).all<{ id: number; domain: string }>()
-    : visibleGroupIds.length > 0
-      ? await c.env.DB.prepare(
-          `SELECT DISTINCT d.id, d.domain FROM domains d
-           JOIN group_domain_relations gdr ON gdr.domain_id = d.id
-           WHERE gdr.group_id IN (${groupPlaceholders})
-             AND d.type IN ('short_link', 'both') AND d.status = 'active'
-           ORDER BY d.domain`
-        ).bind(...visibleGroupIds).all<{ id: number; domain: string }>()
-      : { results: [] as { id: number; domain: string }[] };
+      ).bind(...groupBindings),
+    );
+  }
 
-  // 创建人：仅统计当前用户可见范围内的短链创建者
-  const creators = isSuperAdmin
-    ? await c.env.DB.prepare(
-        `SELECT DISTINCT u.id, u.name, u.email FROM short_links sl
-         JOIN users u ON u.id = sl.created_by
-         ORDER BY u.name LIMIT 500`
-      ).all<{ id: number; name: string; email: string }>()
-    : await c.env.DB.prepare(
-        `SELECT DISTINCT u.id, u.name, u.email FROM short_links sl
-         JOIN users u ON u.id = sl.created_by
-         WHERE sl.created_by = ?
-           ${readableGroupIds.length > 0 ? `OR sl.group_id IN (${readablePlaceholders})` : ''}
-         ORDER BY u.name LIMIT 500`
-         ).bind(currentUser.user_id, ...readableGroupIds).all<{ id: number; name: string; email: string }>();
-
+  const [creators, redirectType, tags, groups, domains] = await c.env.DB.batch<Record<string, unknown>>(statements);
   return jsonResponse({
-    groups: groups.results,
-    domains: domains.results,
+    tags: tags.results,
+    groups: groups?.results ?? [],
+    domains: domains?.results ?? [],
     creators: creators.results,
+    default_redirect_type: redirectType.results[0]?.value === '301' ? '301' : '302',
   });
 });
 
@@ -318,7 +329,7 @@ links.get('/pending-reviews', authMiddleware, async (c) => {
   let sql = `
     SELECT ${linkPublicColumns(Math.floor(Date.now() / 1000))}, d.domain as domain_name, u.name as creator_name, u.email as creator_email,
       pg.name as group_name, rg.name as review_group_name
-    FROM short_links sl
+    FROM live_links sl
     LEFT JOIN domains d ON sl.domain_id = d.id
     LEFT JOIN users u ON sl.created_by = u.id
     LEFT JOIN project_groups pg ON sl.group_id = pg.id
@@ -369,7 +380,7 @@ links.post('/:id/review', authMiddleware, async (c) => {
   }
 
   const link = await c.env.DB.prepare(
-    'SELECT id, short_code, name, target_url, created_by, group_id, domain_id, review_status, review_group_id FROM short_links WHERE id = ?'
+    'SELECT id, short_code, name, target_url, created_by, group_id, domain_id, review_status, review_group_id FROM live_links WHERE id = ?'
   ).bind(linkId).first<{ id: number; short_code: string; name: string; target_url: string; created_by: number; group_id: number | null; domain_id: number | null; review_status: string; review_group_id: number | null }>();
 
   if (!link) {
@@ -399,23 +410,14 @@ links.post('/:id/review', authMiddleware, async (c) => {
   const note = typeof body.note === 'string' ? body.note.trim() || null : null;
   const now = Math.floor(Date.now() / 1000);
 
-  await c.env.DB.prepare(
+  const reviewResult = await c.env.DB.prepare(
     `UPDATE short_links
      SET review_status = ?, review_note = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
-     WHERE id = ?`
+     WHERE id = ? AND deleted_at IS NULL`
   ).bind(approved ? 'approved' : 'rejected', note, currentUser.user_id, now, now, linkId).run();
+  if (!reviewResult.meta.changes) return jsonResponse({ error: '短链已被删除，请刷新后重试' }, 409);
 
   await logAudit(c.env.DB, currentUser.user_id, approved ? 'approve_link' : 'reject_link', c.req.raw, 'link', linkId, JSON.stringify({ note }));
-
-  // 审核结果立即生效：清跳转缓存 + 写/清下线墓碑。
-  // 驳回时写墓碑，边缘即使还缓存着"已通过"的旧行也不会再 302；
-  // 通过时清墓碑，避免此前被驳回留下的墓碑把刚通过的短链挡住。
-  c.executionCtx.waitUntil(invalidateLinkCache(c.env, link.short_code));
-  c.executionCtx.waitUntil(
-    approved
-      ? clearLinkTombstone(c.env, link.short_code, link.domain_id)
-      : setLinkTombstone(c.env, link.short_code, link.domain_id, 'rejected', note)
-  );
 
   // 邮件通知创建者
   const creator = await c.env.DB.prepare('SELECT email FROM users WHERE id = ?')
@@ -687,10 +689,6 @@ links.post('/', authMiddleware, async (c) => {
     ? await c.env.DB.prepare('SELECT domain FROM domains WHERE id = ?').bind(body.domain_id).first<{ domain: string }>()
     : null;
 
-  // 新建的短链可能复用了刚被删除/驳回的别名：清掉同 key 的下线墓碑，
-  // 否则新短链会在墓碑 TTL（120s）内被误判成已下线。
-  c.executionCtx.waitUntil(clearLinkTombstone(c.env, shortCode, body.domain_id ?? null));
-
   const fullUrl = domain ? `https://${domain.domain}/${shortCode}` : `/${shortCode}`;
 
   return jsonResponse({
@@ -711,7 +709,7 @@ links.get('/:id', authMiddleware, async (c) => {
   const link = await c.env.DB.prepare(
     `SELECT ${linkPublicColumns(Math.floor(Date.now() / 1000))}, d.domain as domain_name, u.name as creator_name, u.email as creator_email,
       pg.name as group_name
-     FROM short_links sl
+     FROM live_links sl
      LEFT JOIN domains d ON sl.domain_id = d.id
      LEFT JOIN users u ON sl.created_by = u.id
      LEFT JOIN project_groups pg ON sl.group_id = pg.id
@@ -785,7 +783,7 @@ links.put('/:id', authMiddleware, async (c) => {
     return jsonResponse({ error: '域名 ID 不正确' }, 400);
   }
 
-  const link = await c.env.DB.prepare('SELECT * FROM short_links WHERE id = ?').bind(linkId).first<{
+  const link = await c.env.DB.prepare('SELECT * FROM live_links WHERE id = ?').bind(linkId).first<{
     id: number;
     created_by: number;
     group_id: number | null;
@@ -1030,7 +1028,8 @@ links.put('/:id', authMiddleware, async (c) => {
   params.push(nowSec, linkId);
 
   try {
-    await c.env.DB.prepare(`UPDATE short_links SET ${updates.join(', ')} WHERE id = ?`).bind(...params).run();
+    const result = await c.env.DB.prepare(`UPDATE short_links SET ${updates.join(', ')} WHERE id = ? AND deleted_at IS NULL`).bind(...params).run();
+    if (!result.meta.changes) return jsonResponse({ error: '短链已被删除，请刷新后重试' }, 409);
   } catch {
     // 并发下别名可能被其他请求占用
     return jsonResponse({ error: '该别名已被使用，请更换后重试' }, 409);
@@ -1054,7 +1053,7 @@ links.put('/:id', authMiddleware, async (c) => {
 
     if (recipients.length > 0) {
       const detail = await c.env.DB.prepare(
-        'SELECT name, short_code, target_url FROM short_links WHERE id = ?'
+        'SELECT name, short_code, target_url FROM live_links WHERE id = ?'
       ).bind(linkId).first<{ name: string; short_code: string; target_url: string }>();
 
       const applicant = await c.env.DB.prepare('SELECT name, email FROM users WHERE id = ?')
@@ -1085,66 +1084,8 @@ links.put('/:id', authMiddleware, async (c) => {
     }
   }
 
-  // 短码或配置变更后立即失效跳转缓存（新旧短码都清）
-  c.executionCtx.waitUntil(invalidateLinkCache(c.env, link.short_code, body.short_code));
-
-  // 下线墓碑：本次改完后如果短链处于「不可访问」状态，就写墓碑，让边缘立刻停止 302；
-  // 改回可访问状态（重新启用 / 重新过审）则清墓碑。
-  // 新旧 (短码, 域名) 两个 key 都要处理：改短码或换域名后，旧 key 上的缓存同样可能残留。
-  const finalStatus = nextStatus ?? link.status;
-  const finalReviewStatus = transition !== 'none' ? 'pending' : link.review_status;
-  const tombstoneState: 'cleared' | 'pending' | 'rejected' | 'disabled' =
-    finalReviewStatus === 'pending' ? 'pending'
-      : finalReviewStatus === 'rejected' ? 'rejected'
-        : finalStatus === 'disabled' ? 'disabled'
-          : 'cleared';
-  const tombstoneTargets = new Map<string, { code: string; domainId: number | null }>();
-  for (const target of [
-    { code: link.short_code, domainId: link.domain_id },
-    { code: targetAlias, domainId: targetDomainId },
-  ]) {
-    tombstoneTargets.set(`${target.code}:${target.domainId ?? 'null'}`, target);
-  }
-  c.executionCtx.waitUntil(
-    Promise.all(
-      [...tombstoneTargets.values()].map((target) =>
-        tombstoneState === 'cleared'
-          ? clearLinkTombstone(c.env, target.code, target.domainId)
-          : setLinkTombstone(c.env, target.code, target.domainId, tombstoneState)
-      )
-    )
-  );
-
   return jsonResponse({ success: true, review_status: transition !== 'none' ? 'pending' : link.review_status });
 });
-
-// ========== 删除短链 ==========
-links.delete('/:id', authMiddleware, async (c) => {
-  const linkId = parseInt(c.req.param('id'));
-  if (!Number.isFinite(linkId)) return jsonResponse({ error: '无效的短链 ID' }, 400);
-  const currentUser = c.get('user');
-
-  const link = await c.env.DB.prepare('SELECT * FROM short_links WHERE id = ?').bind(linkId).first<{ id: number; created_by: number; group_id: number | null; domain_id: number | null; short_code: string }>();
-  if (!link) {
-    return jsonResponse({ error: '短链不存在' }, 404);
-  }
-
-  if (!await canManageLink(c.env.DB, currentUser, link, 'delete')) {
-    return jsonResponse({ error: '权限不足，你没有删除该短链的权限' }, 403);
-  }
-
-  await c.env.DB.prepare('DELETE FROM short_links WHERE id = ?').bind(linkId).run();
-
-  // 删除后立即释放别名缓存，并写「已删除」墓碑：
-  // 行已经不在 D1 里了，但边缘缓存的旧行还会被读到，墓碑让这次读取直接给 404。
-  c.executionCtx.waitUntil(invalidateLinkCache(c.env, link.short_code));
-  c.executionCtx.waitUntil(setLinkTombstone(c.env, link.short_code, link.domain_id, 'deleted'));
-
-  await logAudit(c.env.DB, currentUser.user_id, 'delete_link', c.req.raw, 'link', linkId);
-
-  return jsonResponse({ success: true });
-});
-
 
 // ========== 批量导入（管理员） ==========
 // 分批处理思路：先用「批内去重 + 一次分片查询」把所有候选短码的占用情况查清，
@@ -1330,15 +1271,6 @@ links.post('/batch-import', authMiddleware, requireRole('super_admin'), async (c
   }
 
   await logAudit(c.env.DB, currentUser.user_id, 'batch_import_links', c.req.raw, 'link', undefined, JSON.stringify({ count: body.links.length }));
-
-  // 显式指定了自定义别名的条目可能是刚删除/刚驳回过的别名：清掉同 key 的墓碑。
-  // 只处理自定义别名（随机短码不可能与旧短链撞名），避免 500 条随机码产生无谓的 KV 删除。
-  const tombstoneCodes = ready.filter((candidate) => candidate.alias);
-  if (tombstoneCodes.length > 0) {
-    c.executionCtx.waitUntil(
-      Promise.all(tombstoneCodes.map((candidate) => clearLinkTombstone(c.env, candidate.shortCode, domainId)))
-    );
-  }
 
   return jsonResponse({
     results: results.map((item) => item ?? { success: false, error: '未处理', target_url: '' }),

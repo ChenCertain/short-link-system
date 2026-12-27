@@ -5,6 +5,8 @@ import type {
   GroupDetail,
   InitStatus,
   LinkStats,
+  LinkTag,
+  LinkAction,
   MemberOverview,
   OverviewStats,
   PermissionMap,
@@ -35,7 +37,12 @@ export class ApiError extends Error {
 }
 
 export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY)
+  try {
+    return localStorage.getItem(TOKEN_KEY)
+  } catch {
+    // 存储被禁用时仍允许浏览公开页面。
+    return null
+  }
 }
 
 export function setToken(token: string) {
@@ -50,22 +57,42 @@ export function clearToken() {
 export const AUTH_EXPIRED_EVENT = 'sl:auth-expired'
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  if (options.method) inflight.clear()
   const headers = new Headers(options.headers)
-  if (!(options.body instanceof FormData)) {
+  if (options.body != null && !(options.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json')
   }
   const token = getToken()
   if (token) headers.set('Authorization', `Bearer ${token}`)
 
-  const resp = await fetch(`${API_BASE}${path}`, { ...options, headers })
+  // 只给查询设置时限。写入超时后无法判断是否已提交，不能自动重发。
+  const controller = options.method ? null : new AbortController()
+  const cancel = () => controller?.abort()
+  const timer = controller ? window.setTimeout(cancel, 15000) : undefined
+  options.signal?.addEventListener('abort', cancel, { once: true })
+  if (options.signal?.aborted) cancel()
+
+  let resp: Response
+  let text: string
+  try {
+    resp = await fetch(`${API_BASE}${path}`, { ...options, headers, signal: controller?.signal ?? options.signal })
+    text = await resp.text()
+    if (options.method) inflight.clear()
+  } catch (err) {
+    if (options.signal?.aborted) throw err
+    throw new ApiError(controller?.signal.aborted ? '请求超时，请重试' : '网络连接失败，请检查网络', 0)
+  } finally {
+    window.clearTimeout(timer)
+    options.signal?.removeEventListener('abort', cancel)
+  }
 
   let data: unknown = null
-  const text = await resp.text()
   if (text) {
     try {
       data = JSON.parse(text)
     } catch {
-      data = text
+      if (resp.ok) throw new ApiError('服务器响应格式异常，请重试', resp.status)
+      data = text.trimStart().startsWith('<') ? null : text
     }
   }
 
@@ -77,7 +104,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
       payload?.error ||
       payload?.message ||
       (typeof data === 'string' ? data : `请求失败 (${resp.status})`)
-    if (resp.status === 401 && getToken()) {
+    if (resp.status === 401 && token && getToken() === token) {
       clearToken()
       window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT))
     }
@@ -87,7 +114,19 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return data as T
 }
 
-const get = <T>(path: string) => request<T>(path)
+// 仅合并同一登录态下同时发起的相同读取。独立取消的查询与写入不共享请求。
+const inflight = new Map<string, Promise<unknown>>()
+function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  if (signal) return request<T>(path, { signal })
+  const key = JSON.stringify([getToken(), path])
+  const pending = inflight.get(key)
+  if (pending) return pending as Promise<T>
+  const promise = request<T>(path).finally(() => {
+    if (inflight.get(key) === promise) inflight.delete(key)
+  })
+  inflight.set(key, promise)
+  return promise
+}
 const post = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) })
 const put = <T>(path: string, body?: unknown) =>
@@ -360,7 +399,12 @@ export const linksApi = {
       groupId?: number
       domainId?: number
       creatorId?: number
+      sort?: string
+      tag?: string
+      view?: string
+      review?: string
     } = {},
+    signal?: AbortSignal,
   ) => {
     const q = new URLSearchParams()
     if (params.page) q.set('page', String(params.page))
@@ -369,15 +413,27 @@ export const linksApi = {
     if (params.status) q.set('status', params.status)
     if (params.groupId) q.set('groupId', String(params.groupId))
     if (params.domainId) q.set('domainId', String(params.domainId))
+    if (params.sort) q.set('sort', params.sort)
+    if (params.tag) q.set('tag', params.tag)
+    if (params.view) q.set('view', params.view)
+    if (params.review) q.set('review', params.review)
     if (params.creatorId) q.set('creatorId', String(params.creatorId))
-    return get<{ links: ShortLink[]; total: number; page: number; pageSize: number }>(`/api/links?${q}`)
+    return get<{ links: ShortLink[]; total: number; page: number; pageSize: number }>(`/api/links?${q}`, signal)
   },
-  filterOptions: () =>
+  batch: (ids: number[], action: LinkAction, options?: { value?: boolean; expires_at?: number | null; tagId?: number }) =>
+    post<{ success: boolean; count: number }>('/api/links/batch', { ids, action, ...options }),
+  saveTag: (tag: Omit<LinkTag, 'id'>, id?: number) => id
+    ? put<{ tag: LinkTag }>('/api/links/tags/' + id, tag)
+    : post<{ tag: LinkTag }>('/api/links/tags', tag),
+  deleteTag: (id: number) => del<{ success: boolean }>('/api/links/tags/' + id),
+  filterOptions: (trash = false) =>
     get<{
+      tags: LinkTag[]
       groups: { id: number; name: string; parent_id: number | null }[]
-      domains: { id: number; domain: string }[]
+      domains: { id: number; domain: string; is_default_short_link: number }[]
+      default_redirect_type: '301' | '302'
       creators: { id: number; name: string; email: string }[]
-    }>('/api/links/filter-options'),
+    }>('/api/links/filter-options' + (trash ? '?view=trash' : '')),
   create: (payload: {
     target_url: string
     name?: string

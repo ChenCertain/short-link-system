@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { AUTHOR_NAME, copyrightText } from '@/lib/brand'
 import { SourceLink } from '@/components/SourceLink'
@@ -19,7 +19,9 @@ import {
   UsersRound,
   X,
 } from 'lucide-react'
+import { useTheme } from '@/lib/theme'
 import { useAuth } from '@/contexts/AuthContext'
+import { LoadingBlock } from '@/components/ui'
 import { LogoMark } from '@/components/Logo'
 import { cn, ROLE_LABELS } from '@/lib/utils'
 
@@ -53,12 +55,27 @@ const navItems: NavItem[] = [
 ]
 
 export default function Layout() {
+  useTheme()
   const { user, logout } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
   const scrollRef = useRef<HTMLDivElement>(null)
   const menuButtonRef = useRef<HTMLButtonElement>(null)
   const [mobileOpen, setMobileOpen] = useState(false)
+
+  useEffect(() => {
+    const shortcut = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'k' || document.querySelector('[role="dialog"]')) return
+      e.preventDefault()
+      const field = document.getElementById('link-search') as HTMLInputElement | null
+      if (field) {
+        field.focus()
+        field.select()
+      } else navigate('/dashboard/links', { state: { focusSearch: true } })
+    }
+    document.addEventListener('keydown', shortcut)
+    return () => document.removeEventListener('keydown', shortcut)
+  }, [navigate])
 
   // 左侧导航固定、仅右侧内容区滚动，切换页面时需要把内容区滚回顶部
   useEffect(() => {
@@ -155,6 +172,7 @@ export default function Layout() {
             >
               <item.icon className="h-4 w-4" />
               {item.label}
+              {item.to === '/dashboard/links' && <kbd className="ml-auto hidden text-xs opacity-70 lg:block">Ctrl K</kbd>}
             </NavLink>
           ))}
         </nav>
@@ -207,7 +225,9 @@ export default function Layout() {
           </button>
         </div>
         <main className="flex-1 p-4 lg:p-6">
-          <Outlet />
+          <Suspense fallback={<LoadingBlock />}>
+            <Outlet />
+          </Suspense>
         </main>
         <footer className="border-t border-gray-200 px-4 py-4 text-center text-[11px] leading-5 text-gray-400 dark:border-gray-800 dark:text-gray-400">
           <p>作者：{AUTHOR_NAME}</p>

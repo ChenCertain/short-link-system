@@ -17,10 +17,17 @@
     "db:migrate": "cd worker && npx wrangler d1 migrations apply short-link-db --local",
     "db:migrate:remote": "cd worker && npx wrangler d1 migrations apply short-link-db --remote --config wrangler.build.toml",
     "check": "cd worker && npx tsc --noEmit && cd ../frontend && npx tsc --noEmit",
-    "deploy:ci": "npm run build:config && cd worker && npx wrangler deploy --config wrangler.build.toml"
+    "deploy:ci": "npm run build:config && cd worker && npx wrangler deploy --config wrangler.build.toml",
+    "test": "node --test scripts/worker.test.mjs scripts/security.test.mjs",
+    "test:browser": "node --test scripts/browser.test.mjs"
   },
   "workspaces": [
     "frontend",
     "worker"
-  ]
+  ],
+  "devDependencies": {
+    "esbuild": "0.21.5",
+    "miniflare": "3.20250718.3",
+    "playwright-core": "1.59.1"
+  }
 }

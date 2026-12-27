@@ -15,8 +15,7 @@ worker/wrangler.build.toml
 
 # Environment
 .env
-.env.local
-.env.*.local
+.env.*
 # 例外：.env.example 是提交到仓库的模板（只含变量名与说明，不含任何真实值）
 !.env.example
 

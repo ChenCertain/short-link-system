@@ -2,10 +2,10 @@
 // 短链管理与项目组内短链共用同一套编辑体验，避免两处实现漂移。
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { domainsApi, groupsApi, linksApi } from '@/lib/api'
-import type { ProjectGroup, ShortLink } from '@/lib/types'
+import type { ShortLink } from '@/lib/types'
 import { Button, ErrorText, Input, Label, Modal, Select } from '@/components/ui'
 import { useToast } from '@/components/Toast'
-import { flattenGroupTree } from '@/lib/groups'
+import { flattenGroupTree, type TreeGroup } from '@/lib/groups'
 import { cn, localInputToTimestamp, timestampToLocalInput } from '@/lib/utils'
 
 interface EditLinkForm {
@@ -114,7 +114,7 @@ export function ExpiryField({
 
 interface EditLinkModalProps {
   link: ShortLink | null
-  groups: ProjectGroup[]
+  groups: TreeGroup[]
   onClose: () => void
   onSaved?: (reviewStatus?: string) => void
 }
@@ -152,24 +152,23 @@ export function EditLinkModal({ link, groups, onClose, onSaved }: EditLinkModalP
     // 只加载当前用户有权限使用的域名
     setDomains([])
     setDomainsLoading(true)
-    domainRequestRef.current += 1
-    let cancelled = false
+    const seq = ++domainRequestRef.current
     const request = link.group_id
       ? groupsApi.availableDomains(link.group_id)
       : domainsApi.shortLinkDomains()
     request
       .then((data) => {
-        if (!cancelled) setDomains(data.domains)
+        if (seq === domainRequestRef.current) setDomains(data.domains)
       })
       .catch(() => {
-        if (!cancelled) setDomains([])
+        if (seq === domainRequestRef.current) setDomains([])
       })
       .finally(() => {
-        if (!cancelled) setDomainsLoading(false)
+        if (seq === domainRequestRef.current) setDomainsLoading(false)
       })
 
     return () => {
-      cancelled = true
+      domainRequestRef.current += 1
     }
   }, [link])
 
@@ -195,7 +194,7 @@ export function EditLinkModal({ link, groups, onClose, onSaved }: EditLinkModalP
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!link) return
+    if (!link || saving || domainsLoading) return
     setError('')
 
     const aliasInput = form.custom_alias.trim()
@@ -267,14 +266,15 @@ export function EditLinkModal({ link, groups, onClose, onSaved }: EditLinkModalP
   return (
     <Modal
       open={!!link}
+      closeDisabled={saving}
       onClose={onClose}
       title="编辑短链"
       footer={
         <>
-          <Button variant="outline" onClick={onClose}>
+          <Button variant="outline" disabled={saving} onClick={onClose}>
             取消
           </Button>
-          <Button onClick={handleSave} loading={saving}>
+          <Button onClick={handleSave} loading={saving} disabled={domainsLoading}>
             保存
           </Button>
         </>
@@ -327,7 +327,12 @@ export function EditLinkModal({ link, groups, onClose, onSaved }: EditLinkModalP
               aria-invalid={!!error}
               aria-describedby={error ? 'edit-link-error' : undefined}
               value={splitProtocol(form.target_url).rest}
-              onChange={(e) => setForm({ ...form, target_url: withProtocol(protocol, e.target.value) })}
+              onChange={e => {
+                const raw = e.target.value
+                const next = /^https?:\/\//i.test(raw) ? splitProtocol(raw).protocol : protocol
+                setProtocol(next)
+                setForm({ ...form, target_url: withProtocol(next, raw) })
+              }}
             />
           </div>
         </div>

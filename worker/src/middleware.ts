@@ -40,17 +40,9 @@ export const authMiddleware = createMiddleware<{
   // - 禁用账号后旧 JWT 立即失效，不能继续调用接口；
   // - 角色被调整后以数据库为准，避免旧 token 保留超级管理员权限直到过期；
   // - 改口令 / 管理员重置口令后 token_version 自增，旧 JWT 立即失效（审计 C-3）。
-  // 迁移 0012 未执行（无 token_version 列）时降级为不校验版本，其余判断不变。
-  let account: { email: string; role: string; status: string; token_version?: number } | null = null;
-  try {
-    account = await c.env.DB.prepare('SELECT email, role, status, token_version FROM users WHERE id = ?')
-      .bind(payload.user_id)
-      .first<{ email: string; role: string; status: string; token_version?: number }>();
-  } catch {
-    account = await c.env.DB.prepare('SELECT email, role, status FROM users WHERE id = ?')
-      .bind(payload.user_id)
-      .first<{ email: string; role: string; status: string; token_version?: number }>();
-  }
+  const account = await c.env.DB.prepare('SELECT email, role, status, token_version FROM users WHERE id = ?')
+    .bind(payload.user_id)
+    .first<{ email: string; role: string; status: string; token_version: number }>();
   if (!account) {
     return jsonResponse({ error: '账户不存在，请重新登录' }, 401);
   }
@@ -60,7 +52,7 @@ export const authMiddleware = createMiddleware<{
   }
 
   // 令牌版本比对：改口令后旧令牌立即 401（401 会让前端清空本地令牌并回登录页）
-  const currentTokenVersion = Number(account.token_version ?? 0);
+  const currentTokenVersion = account.token_version;
   const tokenVersion = Number(payload.token_version ?? 0);
   if (currentTokenVersion !== tokenVersion) {
     return jsonResponse({ error: '登录状态已失效，请重新登录', code: 'TOKEN_REVOKED' }, 401);

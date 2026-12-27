@@ -1,20 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useLocation, useSearchParams } from 'react-router-dom'
+import { Clock, Link2, Plus, Search, SlidersHorizontal, Star, Tags, Trash2, Upload } from 'lucide-react'
+import { LinkRows } from '@/components/LinkRows'
+import { groupsApi, linksApi } from '@/lib/api'
+import type { ShortLink } from '@/lib/types'
 import {
-  Copy,
-  Eye,
-  EyeOff,
-  Pencil,
-  Plus,
-  QrCode,
-  Search,
-  Trash2,
-  Upload,
-} from 'lucide-react'
-import { domainsApi, groupsApi, linksApi, publicApi } from '@/lib/api'
-import type { ProjectGroup, ShortLink } from '@/lib/types'
-import {
-  Badge,
   Button,
   Card,
   EmptyState,
@@ -24,11 +14,9 @@ import {
   LoadingBlock,
   Modal,
   Select,
-  StatusBadge,
   Textarea,
 } from '@/components/ui'
 import { QRCodeModal } from '@/components/QRCodeModal'
-import { ConfirmDialog } from '@/components/ConfirmDialog'
 import {
   EditLinkModal,
   ExpiryField,
@@ -36,11 +24,19 @@ import {
   splitProtocol,
   withProtocol,
 } from '@/components/EditLinkModal'
-import { buildGroupPaths, flattenGroupTree } from '@/lib/groups'
+import { buildGroupPaths, groupSelectOptions } from '@/lib/groups'
 import { useToast } from '@/components/Toast'
 import { useAuth } from '@/contexts/AuthContext'
-import { buildShortUrl, copyText, formatDateTime, localInputToTimestamp } from '@/lib/utils'
+import { buildShortUrl, cn, localInputToTimestamp } from '@/lib/utils'
 import { useDebouncedValue } from '@/lib/useDebouncedValue'
+
+const TagDialog = lazy(() => import('@/components/TagDialog'))
+const views = [
+  { key: '', label: '全部', icon: Link2 },
+  { key: 'favorites', label: '收藏', icon: Star },
+  { key: 'recent', label: '最近使用', icon: Clock },
+  { key: 'trash', label: '回收站', icon: Trash2 },
+]
 
 interface LinkForm {
   target_url: string
@@ -75,25 +71,59 @@ export default function Links() {
   const isSuperAdmin = user?.role === 'super_admin'
 
   const [links, setLinks] = useState<ShortLink[]>([])
+  const [loadedView, setLoadedView] = useState('')
   const [total, setTotal] = useState(0)
-  const [page, setPage] = useState(1)
-  const [search, setSearch] = useState('')
-  const [status, setStatus] = useState('')
-  const [filterGroup, setFilterGroup] = useState('')
-  const [filterDomain, setFilterDomain] = useState('')
-  const [filterCreator, setFilterCreator] = useState('')
-  const [filterOptions, setFilterOptions] = useState<{
-    groups: { id: number; name: string; parent_id: number | null }[]
-    domains: { id: number; domain: string }[]
-    creators: { id: number; name: string; email: string }[]
-  }>({ groups: [], domains: [], creators: [] })
+  const [query, setQuery] = useSearchParams()
+  const location = useLocation()
+  const view = query.get('view') || ''
+  const status = query.get('status') || ''
+  const filterGroup = query.get('group') || ''
+  const filterDomain = query.get('domain') || ''
+  const filterCreator = query.get('creator') || ''
+  const tag = query.get('tag') || ''
+  const review = query.get('review') || ''
+  const sort = query.get('sort') || ''
+  const page = Math.min(1000, Math.max(1, Number.parseInt(query.get('page') || '1', 10) || 1))
+  const pageSize = [20, 50, 100].includes(Number(query.get('size'))) ? Number(query.get('size')) : 20
+  const filterCount = [status, filterGroup, filterDomain, filterCreator, tag, review].filter(Boolean).length
+  const filtered = filterCount > 0
+  const [expanded, setExpanded] = useState(filtered)
+  const [tagItems, setTagItems] = useState<ShortLink[] | null>(null)
+  const [search, setSearch] = useState(query.get('q') || '')
+  const debouncedSearch = useDebouncedValue(search, 300)
+  const change = useCallback((key: string, value: string) => {
+    setQuery(previous => {
+      const next = new URLSearchParams(previous)
+      if (key !== 'page') next.delete('page')
+      if (value) next.set(key, value)
+      else next.delete(key)
+      return next
+    }, { replace: true })
+  }, [setQuery])
+  const setPage = (n: number) => {
+    change('page', String(n))
+    pageTop.current?.scrollIntoView()
+  }
+  const keyword = query.get('q') || ''
+  useEffect(() => {
+    if (debouncedSearch === search && debouncedSearch.trim() !== keyword) change('q', debouncedSearch.trim())
+  }, [debouncedSearch, search, keyword, change])
+  useEffect(() => {
+    if (location.state?.focusSearch) document.getElementById('link-search')?.focus()
+  }, [location.state])
+  const [filterOptions, setFilterOptions] = useState<Awaited<ReturnType<typeof linksApi.filterOptions>>>({
+    groups: [], domains: [], creators: [], tags: [], default_redirect_type: '302',
+  })
+  const [optionsState, setOptionsState] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const [revision, setRevision] = useState(0)
+  const reloadLinks = () => setRevision((value) => value + 1)
+  const domainRequest = useRef(0)
+  const optionsRequest = useRef(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
-  const [groups, setGroups] = useState<ProjectGroup[]>([])
-  // 系统设置中的默认跳转类型（新建短链时作为初始值）
-  const [defaultRedirectType, setDefaultRedirectType] = useState<'301' | '302'>('302')
-  const [domains, setDomains] = useState<{ id: number; domain: string; is_default_short_link: number }[]>([])
+
+  const { domains, default_redirect_type: defaultRedirectType } = filterOptions
   // 当前所选项目组可用的短链域名
   const [groupDomains, setGroupDomains] = useState<{ id: number; domain: string; is_default_short_link: number }[]>([])
   const [groupDomainsLoading, setGroupDomainsLoading] = useState(false)
@@ -116,18 +146,12 @@ export default function Links() {
 
   const [qrLink, setQrLink] = useState<ShortLink | null>(null)
 
-  // 删除确认
-  const [deleting, setDeleting] = useState<ShortLink | null>(null)
-  const [deleteLoading, setDeleteLoading] = useState(false)
-  // 启停短链请求中：避免连点重复提交
-  const [togglingId, setTogglingId] = useState<number | null>(null)
+  const pageTop = useRef<HTMLDivElement>(null)
 
-  const pageSize = 20
-  const totalPages = Math.max(1, Math.ceil(total / pageSize))
-  // 搜索防抖：逐字上屏时不要每个字符都打一次接口
-  const debouncedSearch = useDebouncedValue(search, 300)
-
-  const groupOptions = useMemo(() => flattenGroupTree(groups), [groups])
+  const totalPages = Math.min(1000, Math.max(1, Math.ceil(total / pageSize)))
+  const groupOptions = useMemo(() => groupSelectOptions(filterOptions.groups)
+    .map(g => ({ id: g.id, label: '　'.repeat(g.depth) + g.label })), [filterOptions.groups])
+  const groups = useMemo(() => groupOptions.map(({ id, label }) => ({ id, name: label })), [groupOptions])
 
   // 项目组完整路径（父组 / 子组），用于表格展示
   const groupPathMap = useMemo(() => buildGroupPaths(filterOptions.groups), [filterOptions.groups])
@@ -144,72 +168,71 @@ export default function Links() {
     return target ? String(target.id) : ''
   }, [domains])
 
-  const loadLinks = useCallback(async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const data = await linksApi.list({
-        page,
-        pageSize,
-        search: debouncedSearch,
-        status,
-        groupId: filterGroup ? Number(filterGroup) : undefined,
-        domainId: filterDomain ? Number(filterDomain) : undefined,
-        creatorId: filterCreator ? Number(filterCreator) : undefined,
-      })
-      // 末页被删空时自动回退一页，否则会停在「暂无短链」且分页条消失
-      if (data.links.length === 0 && page > 1 && data.total > 0) {
-        setPage((prev) => Math.max(1, prev - 1))
-        return
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    async function loadLinks() {
+      setLoading(true)
+      setError('')
+      try {
+        const data = await linksApi.list({
+          page,
+          pageSize,
+          search: keyword,
+          tag, review, sort, view,
+          status,
+          groupId: filterGroup ? Number(filterGroup) : undefined,
+          domainId: filterDomain ? Number(filterDomain) : undefined,
+          creatorId: filterCreator ? Number(filterCreator) : undefined,
+        }, signal)
+        if (signal.aborted) return
+        // 末页被删空时自动回退一页，否则会停在「暂无短链」且分页条消失
+        if (data.links.length === 0 && page > 1) {
+          setPage(Math.max(1, Math.ceil(data.total / pageSize)))
+          return
+        }
+        setLoadedView(view)
+        setLinks(data.links)
+        setTotal(data.total)
+      } catch (err) {
+        if (!signal.aborted) setError((err as Error).message)
+      } finally {
+        if (!signal.aborted) setLoading(false)
       }
-      setLinks(data.links)
-      setTotal(data.total)
-    } catch (err) {
-      setError((err as Error).message)
-    } finally {
-      setLoading(false)
     }
-  }, [page, debouncedSearch, status, filterGroup, filterDomain, filterCreator])
-
-  const loadFilterOptions = useCallback(async () => {
-    try {
-      const data = await linksApi.filterOptions()
-      setFilterOptions({ groups: data.groups, domains: data.domains, creators: data.creators })
-    } catch {
-      // 筛选项加载失败时不影响列表本身
-    }
-  }, [])
-
-  useEffect(() => {
     void loadLinks()
-  }, [loadLinks])
+    return () => controller.abort()
+  }, [page, pageSize, keyword, status, filterGroup, filterDomain, filterCreator, tag, review, sort, view, revision])
+
+  const inTrash = view === 'trash'
+  const loadFilterOptions = useCallback(async () => {
+    const seq = ++optionsRequest.current
+    setOptionsState('loading')
+    try {
+      const data = await linksApi.filterOptions(inTrash)
+      if (seq !== optionsRequest.current) return
+      setFilterOptions(data)
+      setOptionsState('ready')
+    } catch {
+      if (seq === optionsRequest.current) setOptionsState('failed')
+    }
+  }, [inTrash])
 
   useEffect(() => {
-    groupsApi
-      .list()
-      .then((data) => setGroups(data.groups))
-      .catch(() => setGroups([]))
-    domainsApi
-      .shortLinkDomains()
-      .then((data) => setDomains(data.domains))
-      .catch(() => setDomains([]))
-    publicApi
-      .config()
-      .then((data) => {
-        if (data.default_redirect_type) setDefaultRedirectType(data.default_redirect_type)
-      })
-      .catch(() => undefined)
     void loadFilterOptions()
   }, [loadFilterOptions])
 
   const loadGroupDomains = useCallback(async (groupId: string) => {
+    const seq = ++domainRequest.current
     if (!groupId) {
+      setGroupDomainsLoading(false)
       setGroupDomains([])
       return
     }
     setGroupDomainsLoading(true)
     try {
       const data = await groupsApi.availableDomains(Number(groupId))
+      if (seq !== domainRequest.current) return
       setGroupDomains(data.domains)
       // 仅当项目组设置了默认域名时才自动选中，否则留空交由用户选择
       const preferred = data.domains.find((d) => d.is_default_short_link === 1)
@@ -217,14 +240,17 @@ export default function Links() {
         prev.group_id === groupId ? { ...prev, domain_id: preferred ? String(preferred.id) : '' } : prev,
       )
     } catch {
+      if (seq !== domainRequest.current) return
       setGroupDomains([])
+      setCreateError('域名加载失败，请重新选择项目组')
     } finally {
-      setGroupDomainsLoading(false)
+      if (seq === domainRequest.current) setGroupDomainsLoading(false)
     }
   }, [])
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (creating || groupDomainsLoading) return
     setCreateError('')
 
     if (!splitProtocol(createForm.target_url).rest.trim()) {
@@ -267,7 +293,7 @@ export default function Links() {
         expires_at: localInputToTimestamp(createForm.expires_at) ?? undefined,
         redirect_type: Number(createForm.redirect_type),
       })
-      setCreatedUrl(result.short_url)
+      setCreatedUrl(new URL(result.short_url, window.location.origin).href)
       setCreateForm({ ...emptyForm, redirect_type: defaultRedirectType })
       setCreateProtocol('https')
       setGroupDomains([])
@@ -277,43 +303,14 @@ export default function Links() {
       } else {
         show('短链创建成功', 'success')
       }
-      void loadLinks()
+      if (location.search) {
+        setSearch('')
+        setQuery({}, { replace: true })
+      } else reloadLinks()
     } catch (err) {
       setCreateError((err as Error).message)
     } finally {
       setCreating(false)
-    }
-  }
-
-  // 编辑弹窗内部自己维护表单状态与域名列表
-  const openEdit = (link: ShortLink) => setEditing(link)
-
-  const handleToggleStatus = async (link: ShortLink) => {
-    if (togglingId !== null) return
-    setTogglingId(link.id)
-    try {
-      await linksApi.update(link.id, { status: link.status === 'active' ? 'disabled' : 'active' })
-      show(link.status === 'active' ? '已停用' : '已启用', 'success')
-      void loadLinks()
-    } catch (err) {
-      show((err as Error).message, 'error')
-    } finally {
-      setTogglingId(null)
-    }
-  }
-
-  const handleDelete = async () => {
-    if (!deleting) return
-    setDeleteLoading(true)
-    try {
-      await linksApi.remove(deleting.id)
-      show('短链已删除', 'success')
-      setDeleting(null)
-      void loadLinks()
-    } catch (err) {
-      show((err as Error).message, 'error')
-    } finally {
-      setDeleteLoading(false)
     }
   }
 
@@ -350,9 +347,10 @@ export default function Links() {
       const failed = result.results.filter((r) => !r.success)
       const ok = result.results.length - failed.length
       show(`导入完成：成功 ${ok} 条，失败 ${failed.length} 条`, ok > 0 ? 'success' : 'error')
-      void loadLinks()
+      reloadLinks()
       if (failed.length > 0) {
-        // 保留弹窗并列出逐条原因，用户可据此修正后重试
+        // 后端按输入顺序返回。保留原始行，重试时不重复导入已成功的短链。
+        setImportText(lines.filter((_, index) => !result.results[index]?.success).join('\n'))
         setImportFailures(failed.slice(0, 50).map((r) => ({ target_url: r.target_url, error: r.error })))
         return
       }
@@ -365,17 +363,12 @@ export default function Links() {
     }
   }
 
-  const copy = async (link: ShortLink) => {
-    const ok = await copyText(absoluteUrl(link))
-    show(ok ? '短链已复制' : '复制失败', ok ? 'success' : 'error')
-  }
-
   return (
-    <div className="space-y-5">
+    <div ref={pageTop} className="scroll-mt-16 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold text-gray-900 dark:text-gray-100">短链管理</h1>
-          <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">共 {total} 条短链</p>
+          <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">{loading || loadedView !== view ? '正在加载…' : '共 ' + total + ' 条短链'}</p>
         </div>
         <div className="flex gap-2">
           {isSuperAdmin && (
@@ -393,6 +386,7 @@ export default function Links() {
           )}
           <Button
             size="sm"
+            disabled={optionsState !== 'ready'}
             onClick={() => {
               setCreateOpen(true)
               setCreatedUrl('')
@@ -418,264 +412,111 @@ export default function Links() {
       </div>
 
       <Card>
-        <div className="flex flex-wrap items-center gap-3 border-b border-gray-100 px-4 py-3 dark:border-gray-800">
-          <div className="relative min-w-[200px] flex-1">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-            <Input
-              className="pl-9"
-              placeholder="搜索短码、名称、目标链接、创建人或域名"
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value)
-                setPage(1)
-              }}
-            />
-          </div>
-          <Select
-            className="w-36"
-            value={status}
-            onChange={(e) => {
-              setStatus(e.target.value)
-              setPage(1)
-            }}
-          >
-            <option value="">全部状态</option>
-            <option value="active">活跃</option>
-            <option value="disabled">已停用</option>
-            <option value="expired">已过期</option>
-          </Select>
-          {groupOptions.length > 0 && (
-            <Select
-              className="w-44"
-              value={filterGroup}
-              onChange={(e) => {
-                setFilterGroup(e.target.value)
-                setPage(1)
-              }}
-            >
-              <option value="">全部项目组</option>
-              {groupOptions.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.label}
-                  {parentGroupIds.has(g.id) ? '（含子组）' : ''}
-                </option>
+        <div className="space-y-3 border-b border-gray-100 p-4 dark:border-gray-800">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <nav aria-label="短链分类" className="flex max-w-full gap-1 overflow-x-auto rounded-lg bg-gray-100 p-1 dark:bg-gray-800">
+              {views.map(({ key, label, icon: Icon }) => (
+                <button key={key} aria-pressed={view === key}
+                  className={cn('flex shrink-0 items-center gap-1.5 rounded-md px-2 py-2 text-xs font-medium transition-colors sm:px-3 sm:text-sm',
+                    view === key ? 'bg-white text-brand-700 shadow-sm dark:bg-gray-700 dark:text-brand-300'
+                      : 'text-gray-600 hover:text-brand-600 dark:text-gray-400')}
+                  onClick={() => {
+                    setSearch('')
+                    setQuery(key ? { view: key } : {}, { replace: true })
+                  }}>
+                  <Icon className="hidden h-4 w-4 sm:block" />{label}
+                </button>
               ))}
-            </Select>
-          )}
-          {filterOptions.domains.length > 0 && (
-            <Select
-              className="w-48"
-              value={filterDomain}
-              onChange={(e) => {
-                setFilterDomain(e.target.value)
-                setPage(1)
-              }}
-            >
-              <option value="">全部域名</option>
-              {filterOptions.domains.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.domain}
-                </option>
-              ))}
-            </Select>
-          )}
-          {filterOptions.creators.length > 0 && (
-            <Select
-              className="w-40"
-              value={filterCreator}
-              onChange={(e) => {
-                setFilterCreator(e.target.value)
-                setPage(1)
-              }}
-            >
-              <option value="">全部创建人</option>
-              {filterOptions.creators.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name || c.email}
-                </option>
-              ))}
-            </Select>
-          )}
-          {(filterGroup || filterDomain || filterCreator || status) && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setFilterGroup('')
-                setFilterDomain('')
-                setFilterCreator('')
-                setStatus('')
-                setPage(1)
-              }}
-            >
-              重置筛选
+            </nav>
+            <Button variant="ghost" size="sm" onClick={() => setTagItems([])} disabled={optionsState !== 'ready'}>
+              <Tags className="h-4 w-4" />管理标签
             </Button>
-          )}
+          </div>
+          {view === 'trash' && <p className="text-xs leading-5 text-gray-500 dark:text-gray-400">
+            回收站中的短链不会跳转。保留原短码和记录 30 天，期满自动清理。状态为删除前的设置。
+          </p>}
+          {view === 'recent' && <p className="text-xs text-gray-500 dark:text-gray-400">按你最近复制、打开二维码或查看详情的时间排列。</p>}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-0 basis-full sm:min-w-[215px] sm:flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+              <Input id="link-search" type="search" maxLength={512} aria-label="搜索短链" className="pl-9"
+                placeholder="搜索短链或标签" title="搜索短码、名称、网址、标签或创建人" value={search} onChange={e => setSearch(e.target.value)} />
+            </div>
+            <Button variant={expanded || filtered ? 'secondary' : 'outline'} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              <SlidersHorizontal className="h-4 w-4" />筛选{filterCount ? ' · ' + filterCount : ''}
+            </Button>
+            {view !== 'recent' && <Select className="min-w-0 flex-1 sm:w-36 sm:flex-none" value={sort} aria-label="排序" onChange={e => change('sort', e.target.value)}>
+              <option value="">{view === 'trash' ? '最近删除' : '最新创建'}</option>
+              <option value="clicks">访问最多</option>
+              <option value="expires">最早到期</option>
+              <option value="updated">最近更新</option>
+            </Select>}
+            {(search || filtered || sort) && <Button variant="ghost" size="sm" onClick={() => {
+              setSearch('')
+              setQuery(view ? { view } : {}, { replace: true })
+            }}>重置筛选</Button>}
+          </div>
+          {expanded && <div className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
+            <Select aria-label="状态" value={status} onChange={e => change('status', e.target.value)}>
+              <option value="">全部状态</option><option value="active">活跃</option>
+              <option value="disabled">已停用</option><option value="expired">已过期</option>
+            </Select>
+            <Select aria-label="审核状态" value={review} onChange={e => change('review', e.target.value)}>
+              <option value="">全部审核状态</option><option value="approved">已通过</option>
+              <option value="pending">待审核</option><option value="rejected">已驳回</option>
+            </Select>
+            <Select aria-label="标签" value={tag} onChange={e => change('tag', e.target.value)}>
+              <option value="">全部标签</option>
+              {filterOptions.tags.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </Select>
+            <Select aria-label="项目组" value={filterGroup} onChange={e => change('group', e.target.value)}>
+              <option value="">全部项目组</option>
+              {groupOptions.map(g => <option key={g.id} value={g.id}>{g.label}{parentGroupIds.has(g.id) ? '（含子组）' : ''}</option>)}
+            </Select>
+            <Select aria-label="域名" value={filterDomain} onChange={e => change('domain', e.target.value)}>
+              <option value="">全部域名</option>
+              {domains.map(d => <option key={d.id} value={d.id}>{d.domain}</option>)}
+            </Select>
+            <Select aria-label="创建人" value={filterCreator} onChange={e => change('creator', e.target.value)}>
+              <option value="">全部创建人</option>
+              {filterOptions.creators.map(u => <option key={u.id} value={u.id}>{u.name || u.email}</option>)}
+            </Select>
+          </div>}
         </div>
 
-        {error && <div className="px-4 pt-3"><ErrorText>{error}</ErrorText></div>}
-
-        {loading ? (
+        {optionsState === 'failed' && (
+          <div role="alert" className="flex items-center gap-3 px-4 py-3">
+            <ErrorText>筛选和创建选项加载失败</ErrorText>
+            <Button size="sm" variant="outline" onClick={loadFilterOptions}>重试</Button>
+          </div>
+        )}
+        {error ? (
+          <div role="alert" className="flex items-center justify-center gap-3 px-4 py-8">
+            <ErrorText>{error}</ErrorText>
+            <Button size="sm" variant="outline" onClick={reloadLinks}>重试</Button>
+          </div>
+        ) : loadedView !== view || (loading && links.length === 0) ? (
           <LoadingBlock />
         ) : links.length === 0 ? (
-          <EmptyState title="暂无短链" description="点击右上角「创建短链」开始使用" />
+          keyword || filtered
+            ? <EmptyState title="没有匹配的短链" description="请更换关键词或重置筛选" />
+            : view === 'trash' ? <EmptyState title="回收站为空" description="删除的短链将在这里保留 30 天" />
+              : view === 'favorites' ? <EmptyState title="暂无收藏" description="点击短链旁的星标即可收藏" />
+                : view === 'recent' ? <EmptyState title="暂无使用记录" description="复制短链、查看二维码或详情后会显示在这里" />
+                  : <EmptyState title="暂无短链" description="点击「创建短链」开始使用" />
         ) : (
           <>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm md:min-w-[720px]">
-                <thead className="bg-gray-50 text-left text-xs uppercase tracking-wide text-gray-500 dark:bg-gray-800/50 dark:text-gray-400">
-                  <tr>
-                    <th className="px-4 py-3 font-medium">短链 / 名称</th>
-                    <th className="hidden px-4 py-3 font-medium sm:table-cell">目标链接</th>
-                    <th className="px-4 py-3 font-medium">状态</th>
-                    <th className="hidden px-4 py-3 font-medium md:table-cell">项目组</th>
-                    <th className="hidden px-4 py-3 font-medium lg:table-cell">创建者</th>
-                    <th className="hidden px-4 py-3 font-medium sm:table-cell">访问</th>
-                    <th className="hidden px-4 py-3 font-medium xl:table-cell">创建时间</th>
-                    <th className="px-4 py-3 text-right font-medium">操作</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {links.map((link) => {
-                    // 后端按 edit / delete 分别下发权限；旧接口只有 can_manage 时回退，
-                    // 避免「权限已关闭但按钮仍可见 → 点击 403」。
-                    const canEdit = link.can_edit ?? link.can_manage === true
-                    const canDelete = link.can_delete ?? link.can_manage === true
-                    return (
-                    <tr key={link.id} className="hover:bg-gray-50 dark:hover:bg-gray-800/40">
-                      <td className="max-w-[180px] px-4 py-3 md:max-w-none">
-                        <div className="flex items-center gap-2">
-                          <Link
-                            to={`/dashboard/links/${link.id}`}
-                            className="truncate font-medium text-brand-600 hover:underline dark:text-brand-400"
-                            title={`/${link.short_code}`}
-                          >
-                            /{link.short_code}
-                          </Link>
-                        </div>
-                        <p className="mt-0.5 truncate text-xs text-gray-500 dark:text-gray-400">
-                          {link.name || '（未命名）'}
-                        </p>
-                        {/* 移动端：在短链单元格下方补充目标、访问量与归属组 */}
-                        <p className="mt-0.5 truncate text-xs text-gray-400 dark:text-gray-400 sm:hidden" title={link.target_url}>
-                          {link.target_url}
-                        </p>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 sm:hidden">
-                          <Badge tone="blue">{link.click_count} 次访问</Badge>
-                          {link.group_id && (
-                            <span className="truncate text-[11px] text-gray-400" title={groupPathMap.get(link.group_id) || link.group_name || ''}>
-                              {groupPathMap.get(link.group_id) || link.group_name || '-'}
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="hidden max-w-[220px] px-4 py-3 sm:table-cell">
-                        <a
-                          href={link.target_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="block truncate text-gray-600 hover:text-brand-600 dark:text-gray-400"
-                          title={link.target_url}
-                        >
-                          {link.target_url}
-                        </a>
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <StatusBadge status={link.status} />
-                          {link.review_status === 'pending' && <Badge tone="yellow">待审核</Badge>}
-                          {link.review_status === 'rejected' && <Badge tone="red">未通过</Badge>}
-                        </div>
-                        {link.review_status === 'rejected' && link.review_note && (
-                          <p className="mt-1 max-w-[240px] break-words text-xs text-red-600 dark:text-red-400">
-                            驳回原因：{link.review_note}
-                          </p>
-                        )}
-                      </td>
-                      <td className="hidden max-w-[200px] px-4 py-3 text-gray-600 dark:text-gray-400 md:table-cell">
-                        <span className="block truncate" title={link.group_id ? groupPathMap.get(link.group_id) || link.group_name || '' : ''}>
-                          {link.group_id ? groupPathMap.get(link.group_id) || link.group_name || '-' : '-'}
-                        </span>
-                      </td>
-                      <td className="hidden px-4 py-3 lg:table-cell">
-                        <p className="text-gray-700 dark:text-gray-300">{link.creator_name || '-'}</p>
-                        <p className="text-xs text-gray-400">{link.creator_email}</p>
-                      </td>
-                      <td className="hidden px-4 py-3 sm:table-cell">
-                        <Badge tone="blue">{link.click_count}</Badge>
-                      </td>
-                      <td className="hidden px-4 py-3 text-xs text-gray-500 dark:text-gray-400 xl:table-cell">
-                        {formatDateTime(link.created_at)}
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="flex items-center justify-end gap-1">
-                          <button
-                            onClick={() => copy(link)}
-                            className="rounded-md p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-gray-800"
-                            title="复制短链"
-                          >
-                            <Copy className="h-4 w-4" />
-                          </button>
-                          <button
-                            onClick={() => setQrLink(link)}
-                            className="rounded-md p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-gray-800"
-                            title="二维码"
-                          >
-                            <QrCode className="h-4 w-4" />
-                          </button>
-                          {canEdit && (
-                            <>
-                              <button
-                                onClick={() => handleToggleStatus(link)}
-                                disabled={togglingId === link.id}
-                                className="rounded-md p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-40 dark:hover:bg-gray-800"
-                                title={link.status === 'active' ? '停用' : '启用'}
-                              >
-                                {link.status === 'active' ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                              </button>
-                              <button
-                                onClick={() => openEdit(link)}
-                                className="rounded-md p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-gray-800"
-                                title="编辑"
-                              >
-                                <Pencil className="h-4 w-4" />
-                              </button>
-                            </>
-                          )}
-                          {canDelete && (
-                            <button
-                              onClick={() => setDeleting(link)}
-                              className="rounded-md p-1.5 text-gray-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20"
-                              title="删除"
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="flex items-center justify-between border-t border-gray-100 px-4 py-3 text-sm dark:border-gray-800">
-              <span className="text-gray-500 dark:text-gray-400">
-                第 {page} / {totalPages} 页
-              </span>
-              <div className="flex gap-2">
-                <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
-                  上一页
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={page >= totalPages}
-                  onClick={() => setPage((p) => p + 1)}
-                >
-                  下一页
-                </Button>
+            <LinkRows key={location.search} links={links} view={view} loading={loading} tags={filterOptions.tags}
+              paths={groupPathMap} edit={setEditing} qr={setQrLink} openTags={setTagItems}
+              filterTag={id => { setExpanded(true); change('tag', String(id)) }} refresh={reloadLinks} />
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 px-4 py-3 text-xs dark:border-gray-800">
+              <span className="text-gray-500 dark:text-gray-400">第 {page} / {totalPages} 页</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <Select aria-label="每页条数" value={pageSize} className="h-8 w-auto px-2 text-xs" onChange={e => change('size', e.target.value)}>
+                  {[20, 50, 100].map(n => <option key={n} value={n}>{n} 条 / 页</option>)}
+                </Select>
+                <Button variant="outline" size="sm" disabled={loading || page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
+                <Button variant="outline" size="sm" disabled={loading || page >= totalPages} onClick={() => setPage(page + 1)}>下一页</Button>
               </div>
             </div>
           </>
@@ -685,17 +526,18 @@ export default function Links() {
       {/* 创建短链 */}
       <Modal
         open={createOpen}
+        closeDisabled={creating}
         onClose={() => setCreateOpen(false)}
         title="创建短链"
         footer={
           <>
-            <Button variant="outline" onClick={() => setCreateOpen(false)}>
+            <Button variant="outline" disabled={creating} onClick={() => setCreateOpen(false)}>
               取消
             </Button>
             <Button
               onClick={handleCreate}
               loading={creating}
-              disabled={!!createForm.group_id && !groupDomainsLoading && groupDomains.length === 0}
+              disabled={groupDomainsLoading || (!!createForm.group_id && groupDomains.length === 0)}
             >
               创建
             </Button>
@@ -732,9 +574,12 @@ export default function Links() {
                 aria-invalid={!!createError}
                 aria-describedby={createError ? 'create-error' : undefined}
                 value={splitProtocol(createForm.target_url).rest}
-                onChange={(e) =>
-                  setCreateForm({ ...createForm, target_url: withProtocol(createProtocol, e.target.value) })
-                }
+                onChange={e => {
+                  const raw = e.target.value
+                  const protocol = /^https?:\/\//i.test(raw) ? splitProtocol(raw).protocol : createProtocol
+                  setCreateProtocol(protocol)
+                  setCreateForm({ ...createForm, target_url: withProtocol(protocol, raw) })
+                }}
               />
             </div>
             <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
@@ -775,6 +620,7 @@ export default function Links() {
                 value={createForm.group_id}
                 onChange={(e) => {
                   const gid = e.target.value
+                  setCreateError('')
                   setCreateForm({
                     ...createForm,
                     group_id: gid,
@@ -904,7 +750,7 @@ export default function Links() {
         groups={groups}
         onClose={() => setEditing(null)}
         onSaved={() => {
-          void loadLinks()
+          reloadLinks()
           void loadFilterOptions()
         }}
       />
@@ -912,11 +758,12 @@ export default function Links() {
       {/* 批量导入 */}
       <Modal
         open={importOpen}
+        closeDisabled={importing}
         onClose={() => setImportOpen(false)}
         title="批量导入短链"
         footer={
           <>
-            <Button variant="outline" onClick={() => setImportOpen(false)}>
+            <Button variant="outline" disabled={importing} onClick={() => setImportOpen(false)}>
               取消
             </Button>
             <Button onClick={handleImport} loading={importing}>
@@ -931,6 +778,7 @@ export default function Links() {
             （名称和别名可省略；别名 1-64 个字符，支持中文、字母、数字、下划线和短横线）
           </p>
           <Textarea
+            disabled={importing}
             rows={10}
             placeholder={'https://example.com/1,示例一\nexample.com/2,示例二,mylink'}
             value={importText}
@@ -939,7 +787,7 @@ export default function Links() {
           />
           {importFailures.length > 0 && (
             <div className="max-h-48 overflow-y-auto rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-900/20 dark:text-red-300">
-              <p className="mb-1 font-medium">失败明细（最多显示 50 条）：</p>
+              <p className="mb-1 font-medium">已保留失败行，修改后可重试（最多显示 50 条明细）</p>
               <ul className="space-y-1">
                 {importFailures.map((item, index) => (
                   <li key={`${item.target_url}-${index}`} className="break-all">
@@ -959,15 +807,16 @@ export default function Links() {
         title={qrLink ? `二维码 · ${qrLink.name || qrLink.short_code}` : '二维码'}
       />
 
-      <ConfirmDialog
-        open={!!deleting}
-        title="删除短链"
-        description={`确定删除短链「${deleting?.name || deleting?.short_code}」吗？删除后访问记录也会一并清除，操作不可恢复。`}
-        confirmText="确认删除"
-        loading={deleteLoading}
-        onCancel={() => setDeleting(null)}
-        onConfirm={handleDelete}
-      />
+      {tagItems && (
+        <Suspense fallback={<LoadingBlock />}>
+          <TagDialog items={tagItems} tags={filterOptions.tags} close={() => setTagItems(null)}
+            refresh={deletedId => {
+              if (deletedId && String(deletedId) === tag) change('tag', '')
+              void loadFilterOptions()
+              reloadLinks()
+            }} />
+        </Suspense>
+      )}
     </div>
   )
 }

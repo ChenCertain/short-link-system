@@ -69,9 +69,8 @@ function linkScope(scope: StatsScope, alias = 'sl'): { sql: string; params: numb
 
 /** access_logs 范围条件（需要 join short_links 才能按组过滤） */
 function logScope(scope: StatsScope): { join: string; sql: string; params: number[] } {
-  if (scope.all) return { join: '', sql: '', params: [] };
   const link = linkScope(scope);
-  return { join: ' JOIN short_links sl ON sl.id = al.short_link_id', sql: link.sql, params: link.params };
+  return { join: ' JOIN live_links sl ON sl.id = al.short_link_id', sql: link.sql, params: link.params };
 }
 
 /** 把「起始日 + 天数」补全为连续日期序列，缺失日期补 0 */
@@ -127,30 +126,17 @@ stats.get('/overview', async (c) => {
   const todayStart = beijingDayStart();
   const log = logScope(scope);
 
-  const countOf = async (extra: string, params: (string | number)[] = []) => {
-    const row = await c.env.DB.prepare(
-      `SELECT COUNT(*) as count FROM short_links sl WHERE 1=1${scopeCond.sql}${extra}`,
-    )
-      .bind(...scopeCond.params, ...params)
-      .first<{ count: number }>();
-    return row?.count || 0;
-  };
-
-  const [totalLinks, activeLinks, disabledLinks, expiredLinks, totalClicks, todayClicks] =
-    await Promise.all([
-      countOf(''),
-      countOf(" AND sl.status = 'active'"),
-      countOf(" AND sl.status = 'disabled'"),
-      countOf(" AND sl.status = 'expired'"),
-      c.env.DB.prepare(`SELECT COALESCE(SUM(sl.click_count), 0) as total FROM short_links sl WHERE 1=1${scopeCond.sql}`)
-        .bind(...scopeCond.params)
-        .first<{ total: number }>(),
-      c.env.DB.prepare(
-        `SELECT COUNT(*) as count FROM access_logs al${log.join} WHERE al.timestamp >= ?${log.sql}`,
-      )
-        .bind(todayStart, ...log.params)
-        .first<{ count: number }>(),
-    ]);
+  // 一次扫描同时统计总数、派生过期状态和点击量，口径和列表一致。
+  const [totals, today] = await c.env.DB.batch<Record<string, number>>([
+    c.env.DB.prepare(`SELECT COUNT(*) AS total,
+      COUNT(CASE WHEN sl.status = 'active' AND (sl.expires_at IS NULL OR sl.expires_at >= unixepoch()) THEN 1 END) AS active,
+      COUNT(CASE WHEN sl.status = 'disabled' THEN 1 END) AS disabled,
+      COALESCE(SUM(sl.click_count), 0) AS clicks FROM live_links sl WHERE 1=1${scopeCond.sql}`)
+      .bind(...scopeCond.params),
+    c.env.DB.prepare(`SELECT COUNT(*) AS count FROM access_logs al${log.join} WHERE al.timestamp >= ?${log.sql}`)
+      .bind(todayStart, ...log.params),
+  ]);
+  const { total, active, disabled, clicks } = totals.results[0];
 
   let totalUsers = 0;
   let totalGroups = 0;
@@ -176,14 +162,14 @@ stats.get('/overview', async (c) => {
 
   return jsonResponse({
     scope: scope.all ? 'all' : 'groups',
-    total_links: totalLinks,
-    active_links: activeLinks,
-    disabled_links: disabledLinks,
-    expired_links: expiredLinks,
+    total_links: total,
+    active_links: active,
+    disabled_links: disabled,
+    expired_links: total - active - disabled,
     total_users: totalUsers,
     total_groups: totalGroups,
-    today_clicks: todayClicks?.count || 0,
-    total_clicks: totalClicks?.total || 0,
+    today_clicks: today.results[0].count,
+    total_clicks: clicks,
   });
 });
 
@@ -220,38 +206,35 @@ stats.get('/geo', async (c) => {
   const start = beijingDayStart() - (days - 1) * 86400;
   const log = logScope(scope);
 
-  const countries = await c.env.DB.prepare(
-    `SELECT COALESCE(al.country, '未知') as country, COUNT(*) as count
-     FROM access_logs al${log.join}
-     WHERE al.timestamp >= ?${log.sql}
-     GROUP BY COALESCE(al.country, '未知')
-     ORDER BY count DESC
-     LIMIT 50`,
-  )
-    .bind(start, ...log.params)
-    .all<{ country: string; count: number }>();
+  const [countries, regions, totalRow] = await c.env.DB.batch<Record<string, unknown>>([
 
-  const regions = await c.env.DB.prepare(
-    `SELECT COALESCE(al.country, '未知') as country,
+    c.env.DB.prepare(
+      `SELECT COALESCE(al.country, '未知') as country, COUNT(*) as count
+       FROM access_logs al${log.join}
+       WHERE al.timestamp >= ?${log.sql}
+       GROUP BY COALESCE(al.country, '未知')
+       ORDER BY count DESC
+       LIMIT 50`,
+    ).bind(start, ...log.params),
+
+    c.env.DB.prepare(
+      `SELECT COALESCE(al.country, '未知') as country,
             COALESCE(NULLIF(al.region, ''), '') as region,
             COUNT(*) as count
-     FROM access_logs al${log.join}
-     WHERE al.timestamp >= ?${log.sql}
-     GROUP BY COALESCE(al.country, '未知'), COALESCE(al.region, '')
-     ORDER BY count DESC
-     LIMIT 50`,
-  )
-    .bind(start, ...log.params)
-    .all<{ country: string; region: string; count: number }>();
+       FROM access_logs al${log.join}
+       WHERE al.timestamp >= ?${log.sql}
+       GROUP BY COALESCE(al.country, '未知'), COALESCE(al.region, '')
+       ORDER BY count DESC
+       LIMIT 50`,
+    ).bind(start, ...log.params),
 
-  const totalRow = await c.env.DB.prepare(
-    `SELECT COUNT(*) as total FROM access_logs al${log.join} WHERE al.timestamp >= ?${log.sql}`,
-  )
-    .bind(start, ...log.params)
-    .first<{ total: number }>();
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as total FROM access_logs al${log.join} WHERE al.timestamp >= ?${log.sql}`,
+    ).bind(start, ...log.params),
+  ]);
 
   // 总访问量单独统计，避免用被 LIMIT 截断的国家列表求和导致占比偏大
-  const total = totalRow?.total || 0;
+  const total = Number(totalRow.results[0]?.total || 0);
 
   return jsonResponse({
     countries: countries.results,
@@ -274,7 +257,7 @@ stats.get('/top-links', async (c) => {
     `SELECT sl.id, sl.short_code, sl.name, sl.target_url, d.domain as domain_name,
             pg.name as group_name, COUNT(*) as clicks
      FROM access_logs al
-     JOIN short_links sl ON sl.id = al.short_link_id
+     JOIN live_links sl ON sl.id = al.short_link_id
      LEFT JOIN domains d ON sl.domain_id = d.id
      LEFT JOIN project_groups pg ON sl.group_id = pg.id
      WHERE al.timestamp >= ?${scope.all ? '' : ` AND sl.group_id IN (${scope.groupIds.map(() => '?').join(',')})`}
@@ -297,7 +280,7 @@ stats.get('/link/:id', async (c) => {
   const link = await c.env.DB.prepare(
     `SELECT sl.*, d.domain as domain_name, u.name as creator_name, u.email as creator_email,
       pg.name as group_name
-     FROM short_links sl
+     FROM live_links sl
      LEFT JOIN domains d ON sl.domain_id = d.id
      LEFT JOIN users u ON sl.created_by = u.id
      LEFT JOIN project_groups pg ON sl.group_id = pg.id

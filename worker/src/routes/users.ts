@@ -4,9 +4,8 @@
 
 import { Hono } from 'hono';
 import type { Env, JWTPayload } from '../types';
-import { jsonResponse, hashPassword, parseIntClamped, validatePasswordStrength, bumpTokenVersion } from '../utils';
+import { jsonResponse, hashPassword, parseIntClamped, validatePasswordStrength } from '../utils';
 import { authMiddleware, requireGlobalPermission, logAudit } from '../middleware';
-import { invalidateLinkCache } from '../cache';
 import {
   GLOBAL_PERMISSION_KEYS,
   getGlobalPermissions,
@@ -34,15 +33,10 @@ async function canViewUser(db: D1Database, user: JWTPayload, targetId: number): 
 /**
  * 是否「最高权限账户」（网站初始化时创建的那个超级管理员）。
  * 只有最高权限账户可以编辑 / 降级 / 删除其他超级管理员，避免多个超管因同级而互相无法管理。
- * 迁移 0009 未执行时返回 false（退化为普通规则）。
  */
 async function isRootAccount(db: D1Database, userId: number): Promise<boolean> {
-  try {
-    const row = await db.prepare('SELECT is_root FROM users WHERE id = ?').bind(userId).first<{ is_root: number }>();
-    return Number(row?.is_root || 0) === 1;
-  } catch {
-    return false;
-  }
+  const row = await db.prepare('SELECT is_root FROM users WHERE id = ?').bind(userId).first<{ is_root: number }>();
+  return row?.is_root === 1;
 }
 
 /** 把扁平的组列表拼成「父组 / 子组」路径 */
@@ -123,25 +117,17 @@ users.get('/', requireGlobalPermission('user.manage'), async (c) => {
   let query = `SELECT id, email, name, role, status, require_review, review_by, permissions, is_root,
       last_login_at, last_login_ip, created_at,
       CASE WHEN password_hash IS NULL OR password_hash = '' THEN 0 ELSE 1 END AS password_set,
-      (SELECT COUNT(*) FROM short_links WHERE created_by = users.id) AS link_count,
+      (SELECT COUNT(*) FROM live_links WHERE created_by = users.id) AS link_count,
       (SELECT COUNT(*) FROM user_group_relations WHERE user_id = users.id) AS group_count
       FROM users${where}`;
   const countQuery = `SELECT COUNT(*) as total FROM users${where}`;
 
   query += ' ORDER BY created_at DESC LIMIT ? OFFSET ?';
-  let list: { results: { id: number; role: string; permissions: string | null }[] };
-  try {
-    list = await c.env.DB.prepare(query).bind(...params, pageSize, offset).all<{
-      id: number;
-      role: string;
-      permissions: string | null;
-    }>();
-  } catch {
-    // 迁移未执行（users.permissions / users.is_root 不存在）时降级
-    list = await c.env.DB.prepare(query.replace('permissions, is_root,', 'NULL AS permissions, 0 AS is_root,'))
-      .bind(...params, pageSize, offset)
-      .all<{ id: number; role: string; permissions: string | null }>();
-  }
+  const list = await c.env.DB.prepare(query).bind(...params, pageSize, offset).all<{
+    id: number;
+    role: string;
+    permissions: string | null;
+  }>();
   const countResult = await c.env.DB.prepare(countQuery).bind(...params).first<{ total: number }>();
 
   // 附加每个用户所属项目组（按组分类展示 / 筛选时需要）
@@ -411,7 +397,7 @@ users.put('/:id', requireGlobalPermission('user.manage'), async (c) => {
       return jsonResponse({ error: passwordError }, 400);
     }
     const hash = await hashPassword(body.password);
-    updates.push('password_hash = ?');
+    updates.push('password_hash = ?', 'token_version = token_version + 1');
     params.push(hash);
   }
 
@@ -424,12 +410,6 @@ users.put('/:id', requireGlobalPermission('user.manage'), async (c) => {
   params.push(userId);
 
   await c.env.DB.prepare(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`).bind(...params).run();
-
-  // 管理员重置口令后吊销该用户已签发的令牌（审计 C-3）：
-  // token_version 自增后，受害者账号上残留的旧 JWT 下一次请求即 401。
-  if (body.password) {
-    await bumpTokenVersion(c.env.DB, userId);
-  }
 
   // 审核配置变更后，同步该用户「待审核短链」的审核归属
   if (body.require_review !== undefined || body.review_by) {
@@ -531,12 +511,6 @@ users.delete('/:id', requireGlobalPermission('user.manage'), async (c) => {
     }
   }
 
-  // 删除前取出该用户创建的短码：删除后必须清掉跳转缓存，
-  // 否则被删短链在其 TTL 内仍会跳转，别名被别人重新占用后还会串到旧目标
-  const removedCodes = await c.env.DB.prepare('SELECT short_code FROM short_links WHERE created_by = ?')
-    .bind(userId)
-    .all<{ short_code: string }>();
-
   // 先清理关联数据，避免外键约束导致删除失败
   await c.env.DB.batch([
     c.env.DB.prepare(
@@ -548,12 +522,6 @@ users.delete('/:id', requireGlobalPermission('user.manage'), async (c) => {
     c.env.DB.prepare('UPDATE project_groups SET created_by = ? WHERE created_by = ?').bind(currentUser.user_id, userId),
     c.env.DB.prepare('DELETE FROM users WHERE id = ?').bind(userId),
   ]);
-
-  if (removedCodes.results.length > 0) {
-    c.executionCtx.waitUntil(
-      invalidateLinkCache(c.env, ...removedCodes.results.map((row) => row.short_code)),
-    );
-  }
 
   await logAudit(c.env.DB, currentUser.user_id, 'delete_user', c.req.raw, 'user', userId);
 
@@ -574,15 +542,8 @@ users.get('/:id', async (c) => {
       last_login_at, last_login_ip, created_at, updated_at,
       CASE WHEN password_hash IS NULL OR password_hash = '' THEN 0 ELSE 1 END AS password_set
      FROM users WHERE id = ?`;
-  let user: { id: number; role: string; permissions: string | null } | null = null;
-  try {
-    user = await c.env.DB.prepare(detailSql).bind(userId).first<{ id: number; role: string; permissions: string | null }>();
-  } catch {
-    // 迁移未执行（users.permissions / users.is_root 不存在）时降级
-    user = await c.env.DB.prepare(detailSql.replace('permissions, is_root,', 'NULL AS permissions, 0 AS is_root,'))
-      .bind(userId)
-      .first<{ id: number; role: string; permissions: string | null }>();
-  }
+  const user = await c.env.DB.prepare(detailSql).bind(userId)
+    .first<{ id: number; role: string; permissions: string | null }>();
 
   if (!user) {
     return jsonResponse({ error: '用户不存在' }, 404);
@@ -617,14 +578,14 @@ users.get('/:id', async (c) => {
     `SELECT COUNT(*) as total,
       SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active,
       SUM(click_count) as clicks
-     FROM short_links WHERE created_by = ?`
+     FROM live_links WHERE created_by = ?`
   ).bind(userId).first<{ total: number; active: number; clicks: number }>();
 
   const links = await c.env.DB.prepare(
     `SELECT sl.id, sl.short_code, sl.target_url, sl.name, sl.status, sl.click_count, sl.created_at,
       sl.custom_alias, sl.redirect_type, sl.expires_at, sl.domain_id, sl.review_status,
       sl.group_id, d.domain as domain_name, pg.name as group_name
-     FROM short_links sl
+     FROM live_links sl
      LEFT JOIN domains d ON sl.domain_id = d.id
      LEFT JOIN project_groups pg ON sl.group_id = pg.id
      WHERE sl.created_by = ?
@@ -769,14 +730,14 @@ users.get('/:id/links', async (c) => {
     `SELECT sl.id, sl.short_code, sl.target_url, sl.name, sl.status, sl.click_count, sl.created_at,
       sl.custom_alias, sl.redirect_type, sl.expires_at, sl.domain_id, sl.review_status,
       sl.group_id, d.domain as domain_name, pg.name as group_name
-     FROM short_links sl
+     FROM live_links sl
      LEFT JOIN domains d ON sl.domain_id = d.id
      LEFT JOIN project_groups pg ON sl.group_id = pg.id
      WHERE sl.created_by = ?
      ORDER BY sl.created_at DESC LIMIT ? OFFSET ?`
   ).bind(userId, pageSize, offset).all();
 
-  const total = await c.env.DB.prepare('SELECT COUNT(*) as total FROM short_links WHERE created_by = ?')
+  const total = await c.env.DB.prepare('SELECT COUNT(*) as total FROM live_links WHERE created_by = ?')
     .bind(userId)
     .first<{ total: number }>();
 

@@ -74,7 +74,7 @@ export default function Settings() {
               onChange={(e) => setForm({ ...form, default_redirect_type: e.target.value })}
             >
               <option value="302">302 临时跳转（推荐，统计准确）</option>
-              <option value="301">301 永久跳转（浏览器会缓存）</option>
+              <option value="301">301 永久跳转</option>
             </Select>
           </div>
 

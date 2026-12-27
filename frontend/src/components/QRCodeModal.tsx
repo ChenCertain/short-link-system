@@ -1,18 +1,21 @@
 import { useEffect, useState } from 'react'
-import QRCode from 'qrcode'
 import { Modal, Button } from '@/components/ui'
 import { copyText } from '@/lib/utils'
 import { useToast } from '@/components/Toast'
 
 export function QRCodeModal({ open, onClose, url, title }: { open: boolean; onClose: () => void; url: string; title?: string }) {
-  const [dataUrl, setDataUrl] = useState('')
+  const [result, setResult] = useState<{ url: string; src: string } | null>(null)
+  const dataUrl = result?.url === url ? result.src : undefined
   const { show } = useToast()
 
   useEffect(() => {
     if (!open || !url) return
-    QRCode.toDataURL(url, { width: 320, margin: 2, errorCorrectionLevel: 'M' })
-      .then(setDataUrl)
-      .catch(() => setDataUrl(''))
+    let cancelled = false
+    import('qrcode')
+      .then(({ default: qr }) => qr.toDataURL(url, { width: 320, margin: 2, errorCorrectionLevel: 'M' }))
+      .then((src) => { if (!cancelled) setResult({ url, src }) })
+      .catch(() => { if (!cancelled) setResult({ url, src: '' }) })
+    return () => { cancelled = true }
   }, [open, url])
 
   return (
@@ -41,7 +44,7 @@ export function QRCodeModal({ open, onClose, url, title }: { open: boolean; onCl
           <img src={dataUrl} alt="二维码" className="h-64 w-64 rounded-lg bg-white p-2" />
         ) : (
           <div className="flex h-64 w-64 items-center justify-center rounded-lg bg-gray-100 text-sm text-gray-400 dark:bg-gray-800">
-            生成中...
+            {dataUrl === '' ? '生成失败，请关闭后重试' : '生成中…'}
           </div>
         )}
         <p className="break-all text-center text-sm text-gray-600 dark:text-gray-400">{url}</p>

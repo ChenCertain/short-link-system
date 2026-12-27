@@ -13,7 +13,6 @@ import {
   findVerificationCode,
   consumeVerificationCode,
   recordVerificationFailure,
-  bumpTokenVersion,
 } from '../utils';
 import { authMiddleware, logAudit } from '../middleware';
 import { sendVerificationEmail, isSmtpConfigured } from '../services/email';
@@ -38,24 +37,13 @@ interface ProfileUser {
   last_login_at: number | null;
   last_login_ip: string | null;
   created_at: number;
-  token_version?: number;
+  token_version: number;
 }
 
 async function getProfileUser(db: D1Database, userId: number): Promise<ProfileUser | null> {
   const base = `SELECT id, email, name, role, status, password_hash, last_login_at, last_login_ip, created_at, token_version
        FROM users WHERE id = ?`;
-  try {
-    return await db.prepare(base).bind(userId).first<ProfileUser>();
-  } catch {
-    // 迁移 0012 未执行时降级（无 token_version 列）
-    return db
-      .prepare(
-        `SELECT id, email, name, role, status, password_hash, last_login_at, last_login_ip, created_at, 0 AS token_version
-         FROM users WHERE id = ?`,
-      )
-      .bind(userId)
-      .first<ProfileUser>();
-  }
+  return db.prepare(base).bind(userId).first<ProfileUser>();
 }
 
 function toPublicUser(user: ProfileUser, patch: Partial<Pick<ProfileUser, 'name' | 'email'>> = {}) {
@@ -198,7 +186,7 @@ profile.put('/', async (c) => {
           user_id: user.id,
           email: newEmail,
           role: user.role === 'super_admin' ? 'super_admin' : 'user',
-          token_version: Number(user.token_version ?? 0),
+          token_version: user.token_version,
         },
         c.env.JWT_SECRET
       )
@@ -308,23 +296,18 @@ profile.put('/password', async (c) => {
   }
 
   const hash = await hashPassword(newPassword);
-  await c.env.DB.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
-    .bind(hash, Math.floor(Date.now() / 1000), user.id)
-    .run();
-
-  // 令牌吊销：旧 JWT 在下一次请求即被 authMiddleware 拒绝（审计 C-3）。
-  // 前端拿到 401 会清空本地令牌并跳回登录页，因此这里同时返回新令牌，
-  // 让「改口令的本人」保持登录、而「泄漏出去的旧令牌」立即失效。
-  await bumpTokenVersion(c.env.DB, user.id);
-  // 以数据库里的实际值签发（迁移 0012 未执行时 bump 会降级，不能直接用旧值 +1）
-  const refreshed = await getProfileUser(c.env.DB, user.id);
-  const nextVersion = Number(refreshed?.token_version ?? 0);
+  // 密码和会话版本在同一次写入中更新，旧会话失效，本人拿到新令牌。
+  const updated = await c.env.DB.prepare(
+    'UPDATE users SET password_hash = ?, token_version = token_version + 1, updated_at = ? ' +
+    'WHERE id = ? AND token_version = ? RETURNING token_version'
+  ).bind(hash, Math.floor(Date.now() / 1000), user.id, user.token_version).first<{ token_version: number }>();
+  if (!updated) return jsonResponse({ error: '账户状态已变更，请重新登录' }, 401);
   const nextToken = await signJWT(
     {
       user_id: user.id,
       email: user.email,
       role: user.role === 'super_admin' ? 'super_admin' : 'user',
-      token_version: nextVersion,
+      token_version: updated.token_version,
     },
     c.env.JWT_SECRET,
   );
